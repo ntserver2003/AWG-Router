@@ -8,7 +8,7 @@ import os
 import subprocess
 import sys
 
-from .. import awgconf, config, nftgen, system
+from .. import awgconf, config, nftgen, srcaddr, system
 from ..i18n import Msg
 from ..store import Store
 from .common import APP_DIR
@@ -26,15 +26,26 @@ class DiagMixin:
         (PID, fwmark) — через туннель выхода в сети сервера AWG. Выход выбирается так же,
         как для клиентов: не работает — его резервный выход. direct=False (Telegram, 1.23.0): выбранный выход
         не уводит запрос напрямую и резервом «Напрямую» — такой выход считается неработающим."""
-        if out == "direct" or config.DRY_RUN:
+        st = self.store.snapshot()
+        if (out == "direct" and not srcaddr.main(st)) or config.DRY_RUN:
             return None
-        name = (Store.upstream(self.store.snapshot(), out[3:]) or {}).get("name", out) \
-            if out.startswith("up:") else out
-        eff = self.resolve(out, self.store.snapshot())
-        if eff == "direct":
-            if not direct:
+        name = (Store.upstream(st, out[3:]) or {}).get("name", out) \
+            if out.startswith("up:") else srcaddr.split(out)[1] or out
+        eff = self.resolve(out, st)
+        if isinstance(eff, nftgen.Addr):
+            # «Напрямую — адрес» (1.25.0): из сети сервера AWG с меткой адреса — тем же путём, что клиенты; не работает —
+            # блок выше, а не адрес системы. Резерв выхода «Напрямую — адрес» (или «Напрямую», когда основной — другой
+            # адрес) для Telegram — тоже «напрямую»: после выхода никогда (direct=False; проверка 1.25.0, А3)
+            if not direct and not srcaddr.is_direct(out):
                 raise system.SysError(Msg("tg.via_down", name=name))
-            return None
+            t = self.target
+            if not t:
+                raise system.SysError(Msg("tg.via_down", name=name))
+            return t.pid, nftgen.addr_mark(eff.k)
+        if eff == "direct":
+            if not direct and not srcaddr.is_direct(out):
+                raise system.SysError(Msg("tg.via_down", name=name))
+            return None                 # «Напрямую» с адреса системы (выбран он сам или резерв выхода)
         if eff == "block":
             raise system.SysError(Msg("tg.via_blocked", name=name))
         t = self.target
@@ -54,21 +65,30 @@ class DiagMixin:
         if config.DRY_RUN or eff == "block" or not t or not t.exists:
             raise system.SysError(Msg("tr.no_dns_path"))
         mark, via = 0, "direct"
-        if isinstance(eff, int):
+        if isinstance(eff, nftgen.Addr):
+            mark, via = nftgen.addr_mark(eff.k), str(eff)       # «Напрямую — адрес» (1.25.0)
+        elif isinstance(eff, int):
             if eff not in {r.num for r in self.rt.values()}:
                 raise system.SysError(Msg("tr.no_dns_path"))
             mark = nftgen.mark_for(eff)
             u = next((x for x in st["upstreams"] if x["num"] == eff), None)
             via = "up:" + u["id"] if u else "direct"
-        from .notify import TGREQ
-        p = subprocess.run(["nsenter", "-t", str(t.pid), "-n", "--", sys.executable, TGREQ, str(mark)],
-                           input=json.dumps({"dns": host}).encode() + b"\n", capture_output=True, timeout=20)
+        ips = self.dns_via_mark(t, mark, host)
+        if not ips:
+            raise system.SysError(Msg("tr.no_dns_path"))
+        return ips[0], via
+
+    @staticmethod
+    def dns_via_mark(t, mark: int, host: str) -> list[str]:
+        """Адреса IPv4 имени из сети сервера AWG с меткой пути (tgreq.py: 1.1.1.1 / 8.8.8.8 этим путём); [] — нет."""
+        from ..notify import TGREQ
         try:
+            p = subprocess.run(["nsenter", "-t", str(t.pid), "-n", "--", sys.executable, TGREQ, str(mark)],
+                               input=json.dumps({"dns": host}).encode() + b"\n", capture_output=True, timeout=20)
             ips = json.loads(p.stdout.decode(errors="replace")).get("ips") or []
-            ip = str(ipaddress.IPv4Address(ips[0]))
-        except (ValueError, IndexError, TypeError, AttributeError):
-            raise system.SysError(Msg("tr.no_dns_path")) from None
-        return ip, via
+            return [str(ipaddress.IPv4Address(x)) for x in ips]
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
+            return []
 
     def alt_routes(self, via: str) -> list[str]:
         """Другие пути к Telegram, когда выбранный не работает: выходы, которые сейчас работают
@@ -87,7 +107,7 @@ class DiagMixin:
         eff = self.resolve(out, st)
         if eff == "block":
             return {"ok": False, "error": Msg("probe.blocked")}
-        mark = 0 if eff == "direct" else nftgen.mark_for(eff)
+        mark = 0 if eff == "direct" else nftgen.addr_mark(eff.k) if isinstance(eff, nftgen.Addr) else nftgen.mark_for(eff)
         # у выхода SOCKS5 ещё и UDP: пропускает ли прокси QUIC (галочка выхода)
         socks = False
         if isinstance(eff, int):
@@ -97,6 +117,8 @@ class DiagMixin:
             except Exception:  # noqa: BLE001
                 pass
         if config.DRY_RUN:
+            if isinstance(eff, nftgen.Addr):
+                return {"ok": True, "ip": eff.ip, "cc": "DE", "latency_ms": 30, "via": eff}
             res = {"ok": True, "ip": "203.0.113.%d" % (10 + (eff if eff != "direct" else 0)),
                    "cc": "NL" if eff != "direct" else "RU", "latency_ms": 42, "via": eff}
             return {**res, "udp": False} if socks else res
@@ -122,6 +144,11 @@ class DiagMixin:
         dl = self.domain_lists(st)
         sni_on = bool(self.sni_state and self.sni_state.get("state") == "on")
         steps = []
+        # служебные адреса облака клиентам закрыты всегда (c_forward), а не «напрямую» (П50)
+        addr = ipaddress.IPv4Address(ip)
+        if addr in ipaddress.IPv4Network(nftgen.LINK_LOCAL) or ip == nftgen.CLOUD_META:
+            return {"result": "block", "effective": "block",
+                    "steps": [Msg("tr.cloud_meta", ip=ip)]}
         for net in nftgen.LOCAL_NETS:
             if ipaddress.IPv4Address(ip) in ipaddress.IPv4Network(net):
                 return {"result": "direct", "effective": "direct",
@@ -135,6 +162,7 @@ class DiagMixin:
             if r.get("balance"):
                 steps.append(Msg("tr.rule_balance" if pk else "tr.rule_balance_new",
                                  exit=(Store.upstream(st, out[3:]) or {}).get("name", out) if out.startswith("up:")
+                                 else Msg("out.direct_at", addr=out[7:]) if out.startswith("direct@")
                                  else Msg("out." + out)))
             return out
         for r in pol["rules"] if name and sni_on else []:

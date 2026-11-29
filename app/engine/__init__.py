@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import signal
+import subprocess
 import threading
 import time
 
@@ -26,6 +27,7 @@ from ..i18n import Msg, msg_of
 from ..store import TEXT_KINDS, Store
 from ..traffic import Traffic
 from ..users import ServerManager
+from .addrs import AddrsMixin
 from .common import DNS_PORT, LOG_DIR, RUN_DIR, HelperRT, UpRT, _sha, log
 from .diag import DiagMixin
 from .dns import DnsMixin
@@ -43,9 +45,27 @@ SETTLE_SECS = 90         # с: после смены движка или пер�
 MEM_ALERT, MEM_OK = 90, 85   # % занятой памяти: выше — тревога, ниже — снова норма
 CPU_ALERT, CPU_OK = 95, 80   # % загрузки процессора
 RES_ALERT_SECS = 300     # с: столько значение должно держаться выше порога, чтобы стать тревогой
+WMEM_MIN = 16 << 20      # байт: net.core.wmem_max, которое панель советует поднять в LXC (wmem_msg), если nft не назвал больше
 
 
-class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMixin, DiagMixin):
+def wmem_msg(err: str) -> Msg | None:
+    """Отказ nft по размеру (Ж3 проверки Ж): без CAP_NET_ADMIN в начальном пространстве имён (Docker в
+    непривилегированном LXC) netlink берёт за раз не больше net.core.wmem_max хоста — по умолчанию 212 992 байта, а таблица
+    панели со списком России (12 302 сети) больше. nft пишет «Message too long» (musl — «too large») и «Please, rise
+    /proc/sys/net/core/wmem_max on the host namespace. Hint: N bytes»; по-английски и без слова, где это делать. → текст,
+    что сделать на хосте (значение — не меньше подсказки nft и WMEM_MIN, с запасом на рост списков), или None. Делить
+    таблицу на части нельзя: правила постояли бы без списков (путь мимо выхода)."""
+    if "Message too l" not in err and "wmem_max" not in err:
+        return None
+    need = WMEM_MIN
+    hint = err.rsplit("Hint:", 1)[1].split()[0] if "Hint:" in err else ""
+    if hint.isdigit():
+        need = max(need, -(-int(hint) // (1 << 20)) << 20)           # вверх до целых МБ
+    return Msg("err.nft_wmem", cmd=f"sysctl -w net.core.wmem_max={need}",
+               keep=f"echo net.core.wmem_max={need} > /etc/sysctl.d/90-awg-router.conf")
+
+
+class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMixin, DiagMixin, AddrsMixin):
     def __init__(self, store: Store):
         self.store = store
         self.lock = threading.RLock()
@@ -154,15 +174,14 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
             self.notifier.engine_event(msg)
 
     def trigger(self) -> None:
-        self.wake.set()
-
-    def reconcile_soon(self) -> None:
+        """Пройти как можно скорее (не ждать RECONCILE_INTERVAL)."""
         self.wake.set()
 
     def start(self) -> None:
         threading.Thread(target=self._loop, name="reconcile", daemon=True).start()
         threading.Thread(target=self._lists_loop, name="lists", daemon=True).start()
         threading.Thread(target=self._detect_host, name="public-ip", daemon=True).start()
+        threading.Thread(target=self._watch_addrs, name="addresses", daemon=True).start()    # адреса сервера (1.25.0)
         threading.Thread(target=self._watch_sni, name="sni-watch", daemon=True).start()
         if not config.DRY_RUN:
             threading.Thread(target=self._watch_connecting, name="exit-connecting", daemon=True).start()
@@ -198,7 +217,7 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
                 tries += 1
                 ip = None
                 try:
-                    r = self.probe("direct")
+                    r = self.probe("direct@system")     # адрес системы, даже если основной исходящий — другой (П51)
                     ip = r.get("ip") if r.get("ok") else None
                     cc = r.get("cc") if r.get("ok") else None
                     if isinstance(cc, str) and len(cc) == 2 and cc.isalpha() and cc.upper() != getattr(self, "public_cc", None):
@@ -211,8 +230,14 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
                 wait = HOST_FAST_WAIT if tries < HOST_FAST_TRIES else HOST_SLOW_WAIT
                 if ip:
                     self.public_v4, self.public_v4_state = ip, "ok"
-                    if not self.srv.public_host(self.store.snapshot()):
-                        self.store.mutate(lambda st: st["settings"].setdefault("public_host", ip))
+                    try:
+                        if not self.srv.public_host(self.store.snapshot()):
+                            def _first(st, ip=ip):
+                                st["settings"].setdefault("public_host", ip)
+                                Store.split_hosts(st)       # и входящий адрес клиентов — явно (1.25.0)
+                            self.store.mutate(_first)
+                    except Exception:  # noqa: BLE001 — нет места на диске и т. п.: поток не должен умереть (П52)
+                        log.exception("public address")
                     # страна не узналась (ответил только ifconfig.me) — спросить снова через 10 минут, а не через
                     # 6 часов: без неё нет местного DNS пути «напрямую», когда шифрованный не проходит
                     tries, wait = 0, HOST_RECHECK if getattr(self, "public_cc", None) else HOST_SLOW_WAIT
@@ -391,6 +416,7 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
             log.exception("resources")
         with self.lock:
             st = self.store.snapshot()
+            self._pol_memo = None
             try:
                 t = self._fake if config.DRY_RUN else system.discover()
                 while system.recovered:     # прерванная смена порта или обновление: контейнер вернули (system.py)
@@ -439,9 +465,14 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
                 self._stop_all()
                 self._stop_sni()
                 self._stop_dns()
+                # остановили сами (новая цель), а не упали: запустить сразу, без паузы после падения (60 с). Иначе после
+                # перезапуска сервера в первую минуту работы посредника правила по доменам до минуты не действовали
+                # (сайты из них — по правилам по адресам, с «Напрямую» — мимо выхода), а DNS на сервере молчал (проверка З)
+                self._sni_retry = self._dns_retry = 0.0
                 self.target = t
                 self.applied_hash = None
                 self._shape = {}
+                self._addr_live, self._addr_routes, self._addr_nets = {}, None, None   # в новой сети путей адресов нет
                 self._sysctl(t)
             elif t.kind == "host" and not config.DRY_RUN:
                 # интерфейс сервера на хосте пересоздаётся при перезапуске службы — с настройкой по умолчанию
@@ -464,6 +495,10 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
                 # (их личные правила), — до учёта трафика, лимитов и запуска туннелей. Сервер в контейнере
                 # приложения AmneziaVPN сам их не ставит, и всё это время клиенты шли бы мимо выходов
                 self._hold_rules(t, st)
+                try:
+                    self._sync_v6(t)        # IPv6 клиентов — сразу, а не в конце прохода (П11 полной проверки 1.25.0)
+                except Exception:  # noqa: BLE001
+                    log.exception("ipv6 table")
             if self._labels_key != t.key:            # другое ядро (новая цель) — проверить заново
                 self._labels_key, self._qlab_key, self._rlim_key, self._rlim_ok = t.key, None, None, None
                 self._labels = True if config.DRY_RUN else None
@@ -492,6 +527,13 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
                 log.exception("exit traffic")
             self.balancer.feed(self.traffic.take_recent(), time.time())
 
+            # пути исходящих адресов (1.25.0): сеть Docker, ip rule, таблицы — до выходов (туннель подключается с адреса)
+            # и до правил nftables с метками адресов; не встал путь — «Напрямую — адрес» блокируется (Engine.resolve)
+            try:
+                self._addr_pass(t, st)
+            except Exception:  # noqa: BLE001
+                log.exception("addresses")
+                self._addr_live = {}
             self._sync_upstreams(t, st)
             # ip rule запущенных выходов — сразу, до DNS на сервере и правил nftables с их метками
             self._sync_rules(t, add_only=True)
@@ -501,6 +543,8 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
             except Exception:  # noqa: BLE001
                 log.exception("balance")
                 self.bal, self.bal_new, self.bal_nums = {}, None, set()
+            # политики клиентов дальше в проходе одни и те же (посредник, DNS, правила): считаются один раз (_policies)
+            self._pol_memo = {"st": st, "tid": threading.get_ident(), "v": {}}
             try:
                 sniff = self._sync_sni(t, st)
             except Exception as e:  # noqa: BLE001
@@ -520,7 +564,7 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
             if strict != self.strict_on:
                 self.strict_on = strict
                 self.event("warn" if strict else "info", Msg("ev.dom_strict_on" if strict else "ev.dom_strict_off"))
-            text = self.build_ruleset(t, st, sniff, quic)
+            text = self.build_ruleset(t, st, sniff, quic, sni_wait=getattr(self, "_sni_wait", False))
             h = _sha(text)
             present = t.ns(["nft", "list", "chain", "ip", config.NFT_TABLE, "c_prerouting"],
                            check=False).returncode == 0
@@ -530,7 +574,16 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
                     f.write(text)
                 try:
                     t.ns(["nft", "-f", path], timeout=60)
+                except (subprocess.TimeoutExpired, OSError):
+                    if not present:
+                        self._close_forward(t)  # nft завис или не запустился — тоже не «без правил» (П14)
+                    raise
                 except system.SysError as e:
+                    if not present:
+                        self._close_forward(t)  # новая сеть без таблицы панели: не «без правил» (П14)
+                    big = wmem_msg(str(e))
+                    if big:
+                        raise system.SysError(big) from e
                     if self.limits_on() and self.rule_limits(st) and "limit" in str(e) and \
                             self._kernel_blames(t, st, sniff, quic, "_rlim_ok"):
                         # ядро без «limit» в nftables (урезанные сборки): правила — без ограничения скорости, остальное
@@ -549,7 +602,7 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
                     # ядро без nft_queue (OpenVZ/LXC, урезанные сборки): QUIC у этих клиентов — блок, как раньше
                     self._quic_nft = False
                     self.event("warn", Msg("ev.quic_no_queue"))
-                    text = self.build_ruleset(t, st, sniff, False)
+                    text = self.build_ruleset(t, st, sniff, False, sni_wait=getattr(self, "_sni_wait", False))
                     h = _sha(text)
                     with open(path, "w") as f:
                         f.write(text)
@@ -571,8 +624,17 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
                         self.dns.proc.send_signal(signal.SIGUSR1)
                     except OSError:
                         pass
+            self._pol_memo = None
             self._save_hold(t, st)
             self._sync_rules(t)
+            try:
+                self._run_drops(t, st)          # ручная смена пути: обрыв соединений, у которых он сменился (1.25.0)
+            except Exception:  # noqa: BLE001
+                log.exception("connections with a new path")
+            try:
+                self._addr_pass(t, st, add_only=False)      # ip rule адресов, которых больше нет
+            except Exception:  # noqa: BLE001
+                log.exception("addresses")
             try:
                 self._sync_v6(t)
             except Exception:  # noqa: BLE001
@@ -593,7 +655,7 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
         old, slots = getattr(self, attr, None), dict(self._sniff_slots)
         try:
             setattr(self, attr, False)
-            text = self.build_ruleset(t, st, sniff, quic)
+            text = self.build_ruleset(t, st, sniff, quic, sni_wait=getattr(self, "_sni_wait", False))
         finally:
             setattr(self, attr, old)
             # номера политик посредника — как были: пробный набор не должен их сдвигать
@@ -642,8 +704,14 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
                             t.ns(["ip", "rule", "del", "priority", str(prio)], check=False)
                             t.ns(["ip", "route", "flush", "table",
                                   str(config.TABLE_BASE + prio - config.RULE_PRIO_BASE)], check=False)
+                        # пути исходящих адресов (1.25.0); сами адреса и сети Docker убирает только удаление панели
+                        if config.ADDR_PRIO_BASE < prio <= config.ADDR_PRIO_BASE + config.ADDR_MAX:
+                            t.ns(["ip", "rule", "del", "priority", str(prio)], check=False)
+                            t.ns(["ip", "route", "flush", "table",
+                                  str(config.ADDR_TABLE_BASE + prio - config.ADDR_PRIO_BASE)], check=False)
                 except ValueError:
                     pass
+                self._addr_live, self._addr_routes = {}, None
             self.applied_hash = None
 
     def shutdown(self) -> None:
@@ -656,18 +724,24 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
         else:
             with self.lock:
                 self._stop_all()
-                self._stop_dns()        # клиенты переходят на второй DNS из конфига (сервер из настроек)
-                if self.sni:
-                    self._stop_sni()
-                    t = self.target
-                    if t:
-                        # без sniproxy.py перенаправление в него оборвало бы HTTPS у клиентов с
-                        # правилами по доменам: оставляем только правила по адресам (с галочкой
-                        # routing.strict у этих клиентов — блок до запуска панели)
-                        try:
+                had = self.sni is not None
+                t = self.target
+                if t and t.exists and not config.DRY_RUN:
+                    # без sniproxy.py: у клиентов с правилами по доменам TCP 80/443 и QUIC — в блок, пока панели нет,
+                    # а не по правилам по адресам (с «Напрямую» сайты из правила шли бы с адреса сервера, З2); с
+                    # галочкой routing.strict — весь их трафик. И когда посредник упал до остановки: применённые
+                    # правила тогда без него, и правила по доменам не действовали бы всё время, пока панели нет.
+                    # Первыми, до остановки посредника и DNS (каждая — до 5 с): Docker ждёт панель 10 с
+                    try:
+                        if had or self.domain_rules_on(st):
                             p = os.path.join(RUN_DIR, "ruleset.nft")
                             with open(p, "w") as f:
-                                f.write(self.build_ruleset(t, st, None))
+                                f.write(self.build_ruleset(t, st, None, sni_wait=True))
                             t.ns(["nft", "-f", p], check=False, timeout=60)
-                        except Exception:  # noqa: BLE001
-                            log.exception("ruleset without sniproxy")
+                    except Exception:  # noqa: BLE001
+                        log.exception("ruleset without sniproxy")
+                if had:
+                    self._stop_sni()
+                # DNS клиентов перенаправлен на DNS на сервере (П5): пока панели нет, имена не разрешаются, но и мимо
+                # выходов не уходят; с «Вернуть всё напрямую» (teardown выше) перенаправления нет
+                self._stop_dns()

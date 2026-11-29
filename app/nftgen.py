@@ -24,6 +24,8 @@ LOCAL_NETS = [
 # Сеть link-local: в облаках там служебный адрес 169.254.169.254 (данные сервера, у AWS — и ключи доступа к
 # облаку). Клиентам VPN он не нужен, а маршрутизаторы такие адреса и так не пересылают (RFC 3927)
 LINK_LOCAL = "169.254.0.0/16"
+# служебный адрес Alibaba Cloud (данные сервера и ключи роли RAM): он в 100.64.0.0/10, а не в link-local
+CLOUD_META = "100.100.100.200"
 
 ACCT_TABLE = "awgr_acct"
 ACCT_VER = 1
@@ -165,7 +167,30 @@ class Sticky(int):
         return f"Sticky({int(self)})"
 
 
+class Addr(str):
+    """«Напрямую» с дополнительного исходящего адреса (1.25.0): строка "direct@<адрес>" (так её видят браузер, журнал и
+    ключи политик sniproxy.py), k — номер адреса: метка addr_mark(k) → ip rule → своя таблица маршрутов. Не число: везде,
+    где isinstance(…, int), — выход через туннель, а это не он."""
+
+    def __new__(cls, ip: str, k: int):
+        o = str.__new__(cls, "direct@" + ip)
+        o.ip, o.k = ip, int(k)
+        return o
+
+    def __repr__(self) -> str:
+        return f"Addr({self.ip!r}, {self.k})"
+
+
+def addr_mark(k: int) -> int:
+    return config.ADDR_MARK_BASE + int(k)
+
+
+ADDR_LO, ADDR_HI = config.ADDR_MARK_BASE + 1, config.ADDR_MARK_BASE + config.ADDR_MAX
+
+
 def out_chain(out) -> str:
+    if isinstance(out, Addr):
+        return f"o_a{out.k}"
     if out == "direct":
         return "o_direct"
     if out == "block":
@@ -175,8 +200,16 @@ def out_chain(out) -> str:
     return f"o_u{int(out)}"
 
 
+def _mss(match: str, u: dict) -> str:
+    """MSS clamp под MTU туннеля выхода: пересылка в обе стороны (c_forward) и свои соединения sniproxy.py (c_mss_out)."""
+    mss = int(u.get("mtu", 1280)) - 40
+    return f"\t\t{match} tcp flags & (syn | rst) == syn tcp option maxseg size > {mss} tcp option maxseg size set {mss}"
+
+
 def _okey(o):
-    """Выход в ключе политики: Sticky(N) и N — разные цепочки."""
+    """Выход в ключе политики: Sticky(N) и N — разные цепочки; адрес — по номеру."""
+    if isinstance(o, Addr):
+        return ("addr", o.k)
     return ("sticky", int(o)) if isinstance(o, Sticky) else o
 
 
@@ -235,7 +268,7 @@ EXIT_MASK = 0xFFFFFF00
 
 
 def _policy_chain(name: str, policy: dict, available: set[str], sniff: bool = False,
-                  outs=None, dom: bool = False, quic: bool = False, labels: bool = False) -> str:
+                  outs=None, dom: bool = False, quic: bool = False, labels: bool = False, web_block: bool = False) -> str:
     """Цепочка политики. sniff — у политики есть правила по доменам: её TCP 80/443 идёт в
     sniproxy.py, а QUIC (UDP 443) блокируется — кроме пакетов, которые разобрала по имени очередь
     (quic: метка «пропустить» — дальше обычные правила; остальные решения цепочка c_prerouting
@@ -244,16 +277,27 @@ def _policy_chain(name: str, policy: dict, available: set[str], sniff: bool = Fa
     outs — свои цепочки выходов (для q_* в hook output).
     labels — учёт по правилам: совпавшее правило ставит соединению метку conntrack со своим номером в политике
     (policy["slots"]), «По умолчанию» — RULE_DEFAULT_SLOT; по ним считает таблица racct_ruleset. У правила с
-    ограничением скорости (policy["lims"]) — ещё метки RULE_LIM_BASE + номер ограничения и RULE_LIM_ANY."""
+    ограничением скорости (policy["lims"]) — ещё метки RULE_LIM_BASE + номер ограничения и RULE_LIM_ANY.
+    web_block — посредника нет, потому что панели нет или она его ещё не запустила (generate: sni_wait): TCP 80/443 и
+    QUIC — в блок, а не по правилам по адресам и «По умолчанию» (З2)."""
     oc = outs or out_chain
     slots = policy.get("slots") if labels else None
     lims = (policy.get("lims") or ()) if labels else ()
     lines = [f"\tchain {name} {{"]
+    if web_block:
+        # все, не только новые и не только адреса из DOM_SET: набор в новой таблице пуст, а устройства ходят по адресам
+        # из своего кэша — сайт из правила ушёл бы по правилам по адресам, с «Напрямую» — с адреса сервера
+        lines.append(f"\t\ttcp dport {{ 80, 443 }} goto {oc('block')}")
+        lines.append(f"\t\tudp dport 443 goto {oc('block')}")
     if sniff:
         pre = f"ip daddr @{DOM_SET} " if dom else ""
         skip = f"meta mark != {config.QUIC_PASS_MARK:#x} " if quic else ""
         lines.append(f"\t\t{pre}udp dport 443 {skip}goto {oc('block')}")
-        lines.append(f"\t\t{pre}tcp dport {{ 80, 443 }} meta mark set {config.SNIFF_MARK:#x} accept")
+        # только новые соединения: открытое раньше (до перенаправления или до того, как адрес попал в dom4) с этой меткой
+        # ушло бы по основной таблице мимо выхода — перенаправить его уже нельзя, оно идёт по правилам ниже
+        lines.append(f"\t\t{pre}tcp dport {{ 80, 443 }} ct state new meta mark set {config.SNIFF_MARK:#x} accept")
+        # пакеты уже перенаправленных соединений (их ведёт conntrack) — посреднику, мимо правил по адресам
+        lines.append(f"\t\t{pre}tcp dport {{ 80, 443 }} ct status dnat accept")
     for i, (list_ids, out) in enumerate(policy["rules"]):
         lab = f"ct label set {int(slots[i])} " if slots is not None else ""
         if i < len(lims) and lims[i] is not None:
@@ -275,7 +319,8 @@ def layout(global_policy: dict, client_policies: dict[str, dict], up_nums: set[i
     balance — номера рабочих выходов балансировки: Sticky на другой выход становится обычным."""
     def norm(policy: dict) -> dict:
         # выход на несуществующий туннель → блок (безопасный вариант)
-        fix = lambda o: o if o in ("direct", "block") or o in up_nums else "block"
+        # «Напрямую — адрес» приходит уже проверенным (Engine.resolve: адрес работает и его путь стоит)
+        fix = lambda o: o if isinstance(o, Addr) or o in ("direct", "block") or o in up_nums else "block"  # noqa: E731
         # Sticky — только на рабочий выход балансировки (у «По умолчанию» и у правил с балансировкой, 1.24.0)
         unstick = lambda o: int(o) if isinstance(o, Sticky) and int(o) not in balance else o  # noqa: E731
         rules = [(l, unstick(fix(o))) for l, o in policy["rules"]]
@@ -329,6 +374,21 @@ def sniff_marks(policies: dict, slots: dict | None = None) -> dict[str, int]:
     slots.clear()
     slots.update(new)
     return {n: config.SNIFF_OUT_BASE + new[keys[n]] for n in names}
+
+
+def _addr_guard(addrs: dict[int, dict], verdict: str, post: bool = False) -> list[str]:
+    """Защита «Напрямую — адрес» (1.25.0): пакет с меткой адреса K уходит только через интерфейс своего пути (post — и
+    после подмены — только с этим адресом на хосте); метка номера без пути — никуда. Только точные метки панели."""
+    out = []
+    for k, a in sorted(addrs.items()):
+        m = addr_mark(k)
+        lo = 'oifname != "lo" ' if post else ""     # соединение посредника к адресу самого сервера — через lo
+        out.append(f'\t\tmeta mark {m:#x} {lo}oifname != "{a["dev"]}" {verdict}')
+        if post and a.get("nat") == "snat":
+            out.append(f"\t\tmeta mark {m:#x} {lo}ip saddr != {a['ip']} {verdict}")
+    known = ", ".join(f"{addr_mark(k):#x}" for k in sorted(addrs))
+    out.append(f"\t\tmeta mark {ADDR_LO:#x}-{ADDR_HI:#x} " + (f"meta mark != {{ {known} }} " if known else "") + verdict)
+    return out
 
 
 def _own_lim() -> str:
@@ -387,9 +447,13 @@ def generate(wg_iface: str, lists: dict[str, list[str]], upstreams: list[dict],
              global_policy: dict, client_policies: dict[str, dict], sniff_port: int | None = None,
              balance: set[int] | frozenset = frozenset(), dom_filter: bool = False,
              quic: bool = False, strict: bool = False, slots: dict | None = None, labels: bool = False,
-             limits: dict[int, tuple[int, int]] | None = None) -> str:
+             limits: dict[int, tuple[int, int]] | None = None, addrs: dict[int, dict] | None = None,
+             dns_to: str | None = None, sni_wait: bool = False) -> str:
     """sniff_port — где слушает sniproxy.py (правила по доменам);
     None — посредника нет, правила по доменам не действуют, работают только правила по адресам.
+    sni_wait — посредника нет, потому что нет панели (правила до туннелей, «до панели», при остановке): у клиентов с
+    правилами по доменам TCP 80/443 и QUIC — в блок (сайты в это время не открываются, но и мимо выхода не идут, З2);
+    остальной их трафик — по правилам по адресам и «По умолчанию». strict важнее (весь их трафик — в блок).
     balance — номера рабочих выходов балансировки: соединение, записанное в conntrack на один из них,
     остаётся на нём (цепочки ob_u*, выход Sticky в политике).
     dom_filter — перехватывать только адреса из набора DOM_SET (его наполняет dnsproxy.py).
@@ -398,11 +462,22 @@ def generate(wg_iface: str, lists: dict[str, list[str]], upstreams: list[dict],
     strict — правила по доменам сейчас не действуют (sniff_port None), а выбрано «тогда блокировать»:
     у клиентов с правилами по доменам весь трафик (кроме местных сетей и самого сервера) — в блок.
     labels — учёт трафика по правилам (1.24.0): правила политик ставят метку conntrack (ct label) со своим номером.
-    limits — ограничения скорости правил (1.24.0, только с labels): {номер j: (к клиентам, от клиентов) байт/с; 0 — нет}."""
+    limits — ограничения скорости правил (1.24.0, только с labels): {номер j: (к клиентам, от клиентов) байт/с; 0 — нет}.
+    addrs — исходящие адреса, чей путь стоит (1.25.0): {номер K: {"ip", "dev", "nat"}}; dev — интерфейс, через который
+    уходит «Напрямую — адрес» (на хосте — интерфейс маршрута по умолчанию, в контейнере — сеть Docker адреса), nat:
+    "snat" (на хосте: подменить адрес отправителя на этот) | "masq" (в контейнере: адрес этой сети, дальше — Docker).
+    Адрес без пути — блок (o_a<K> ставит метку блока): метка адреса без своего ip rule ушла бы по основной таблице —
+    «Напрямую» с адреса системы.
+    dns_to — адрес DNS на сервере (включён «DNS на сервере», 1.25.0, П5): все запросы DNS клиентов (UDP и TCP 53, к
+    любому адресу) идут к нему — и второй DNS из конфига, и DNS, вписанный на устройстве: иначе имена сайтов правил
+    «через выход» уходили бы мимо выхода открытым текстом. Свои запросы сервера (dnsproxy.py — output) не задеты."""
     T = config.NFT_TABLE
     up_nums = {u["num"] for u in upstreams}
     alive = sorted(n for n in balance if n in up_nums)
     policies, client_map = layout(global_policy, client_policies, up_nums, balance)
+    addrs = {int(k): v for k, v in (addrs or {}).items() if 1 <= int(k) <= config.ADDR_MAX}
+    addr_ks = sorted({o.k for p in policies.values() for o in [p["default"], *(o for _, o in p["rules"])]
+                      if isinstance(o, Addr)} | set(addrs))
     marks = sniff_marks(policies, slots) if sniff_port else {}
 
     used_lists = sorted({lid for p in policies.values() for l, _ in p["rules"] for lid in l})
@@ -444,7 +519,7 @@ def generate(wg_iface: str, lists: dict[str, list[str]], upstreams: list[dict],
                  f"\t\tudp dport 443 meta mark != 0x0 meta mark != {config.QUIC_PASS_MARK:#x} "
                  f"ct mark set meta mark | {config.QUIC_CT_BIT:#x} accept\n") if quic else ""
     out.append(f"""\tchain c_prerouting {{
-\t\ttype filter hook prerouting priority mangle; policy accept;
+\t\ttype filter hook prerouting priority mangle + 10; policy accept;
 \t\tiifname != "{wg_iface}" return
 \t\tip daddr @local4 return
 {quic_line}\t\tip saddr vmap @clients
@@ -456,7 +531,8 @@ def generate(wg_iface: str, lists: dict[str, list[str]], upstreams: list[dict],
             out.append(f"\tchain {name} {{\n\t\tgoto o_block\n\t}}")
             continue
         out.append(_policy_chain(name, policies[name], available, name in marks, dom=dom_filter, quic=quic,
-                                 labels=labels))
+                                 labels=labels,
+                                 web_block=sni_wait and not sniff_port and bool(policies[name].get("domain"))))
     if quic:
         # вердикт QUIC с номером правила (биты QUIC_SLOT_MASK; их ставит sniproxy.py, только когда этот набор уже
         # стоит) — метка соединения для учёта; биты снимаются всегда: с ними метка выхода не совпала бы с ip rule
@@ -470,6 +546,9 @@ def generate(wg_iface: str, lists: dict[str, list[str]], upstreams: list[dict],
 
     out.append("\tchain o_direct {\n\t\taccept\n\t}")
     out.append(f"\tchain o_block {{\n\t\tmeta mark set {config.MARK_BLOCK:#x} accept\n\t}}")
+    for k in addr_ks:
+        m = addr_mark(k) if k in addrs else config.MARK_BLOCK
+        out.append(f"\tchain o_a{k} {{\n\t\tmeta mark set {m:#x} accept\n\t}}")
     no_quic = {u["num"] for u in upstreams if u.get("no_quic")}
     for u in sorted(upstreams, key=lambda x: x["num"]):
         out.append(f"\tchain o_u{u['num']} {{\n{_no_quic(u['num'] in no_quic)}"
@@ -482,6 +561,9 @@ def generate(wg_iface: str, lists: dict[str, list[str]], upstreams: list[dict],
         "\t\ttype filter hook forward priority filter; policy accept;",
         # служебный адрес облака (169.254.169.254): link-local входит в local4 и шёл бы с самого сервера при любом выходе
         f'\t\tiifname "{wg_iface}" ip daddr {LINK_LOCAL} reject with icmp type admin-prohibited',
+        f'\t\tiifname "{wg_iface}" ip daddr {CLOUD_META} reject with icmp type admin-prohibited',
+        # пакет с меткой перенаправления в посредника пересылается — значит, перенаправлен не был (П2): никуда
+        f'\t\tiifname "{wg_iface}" meta mark {config.SNIFF_MARK:#x} reject with icmp type admin-prohibited',
         f"\t\tmeta mark {config.MARK_BLOCK:#x} reject with icmp type admin-prohibited",
         # биты номера правила из вердикта QUIC снимает q_lab; дошли сюда — метка выхода не та, что у ip rule
         f'\t\tiifname "{wg_iface}" meta mark & {bits:#x} != 0x0 reject with icmp type admin-prohibited',
@@ -489,14 +571,11 @@ def generate(wg_iface: str, lists: dict[str, list[str]], upstreams: list[dict],
         # основная таблица) — отказ, а не путь мимо выхода
         f'\t\tmeta mark & {EXIT_MASK:#x} == {config.MARK_BASE:#x} oifname != "{config.IFACE_PREFIX}*" '
         "reject with icmp type admin-prohibited",
+        *_addr_guard(addrs, "reject with icmp type admin-prohibited"),
     ]
     for u in sorted(upstreams, key=lambda x: x["num"]):
         ifn = f"{config.IFACE_PREFIX}{u['num']}"
-        mss = int(u.get("mtu", 1280)) - 40
-        fwd.append(f'\t\toifname "{ifn}" tcp flags & (syn | rst) == syn '
-                   f'tcp option maxseg size > {mss} tcp option maxseg size set {mss}')
-        fwd.append(f'\t\tiifname "{ifn}" tcp flags & (syn | rst) == syn '
-                   f'tcp option maxseg size > {mss} tcp option maxseg size set {mss}')
+        fwd += [_mss(f'oifname "{ifn}"', u), _mss(f'iifname "{ifn}"', u)]
     fwd.append("\t}")
     out.append("\n".join(fwd))
     out.extend(_limit_chains(wg_iface, limits, labels))
@@ -515,17 +594,20 @@ def generate(wg_iface: str, lists: dict[str, list[str]], upstreams: list[dict],
                    + (f"\t\telements = {{ {', '.join(elems)} }}\n" if elems else "") + "\t}")
         dom = f"ip daddr @{DOM_SET} " if dom_filter else ""
         keep = 0xFFFFFFFF ^ config.QUIC_CT_BIT
+        # Чужая метка до нас (wg-quick с полным туннелем: `meta mark set ct mark` в premangle) — не решение: c_prerouting
+        # принял бы её как решение очереди, а решение для остановленного выхода ушло бы мимо него (проверка исправлений)
         # Решение из conntrack — только если его путь ещё есть: метка выхода, который остановили, без
         # своего ip rule пошла бы по основной таблице, то есть мимо выхода напрямую. Такой поток QUIC
         # дальше блокируется (строка блока QUIC в политике), и браузер переходит на TCP.
-        live = sorted({mark_for(n) for n in up_nums}
+        live = sorted({mark_for(n) for n in up_nums} | {addr_mark(k) for k in addrs}
                       | {config.QUIC_PASS_MARK, config.QUIC_DIRECT_MARK, config.MARK_BLOCK})
         restore = ", ".join(f"{m | config.QUIC_CT_BIT:#x}" for m in live)
         out.append(f"""\tchain c_quic {{
-\t\ttype filter hook prerouting priority mangle - 5; policy accept;
+\t\ttype filter hook prerouting priority mangle + 5; policy accept;
 \t\tiifname != "{wg_iface}" return
 \t\tudp dport != 443 return
 \t\tip daddr @local4 return
+\t\tmeta mark set 0x0
 \t\tct mark {{ {restore} }} meta mark set ct mark & {keep:#x} accept
 \t\tct state != new return
 \t\t{who}{dom}queue num {config.QUIC_QUEUE} bypass
@@ -539,8 +621,7 @@ def generate(wg_iface: str, lists: dict[str, list[str]], upstreams: list[dict],
 \t}}""")
         # соединения sniproxy.py без совпадения по домену: обычные правила политики клиента
         # (метка политики → цепочка q_*; смена метки в type route — новый выбор маршрута)
-        oq = lambda o: "oq_direct" if o == "direct" else "oq_block" if o == "block" else \
-            f"oqb_u{int(o)}" if isinstance(o, Sticky) else f"oq_u{int(o)}"
+        oq = lambda o: "oq" + out_chain(o)[1:]          # o_u1 → oq_u1, ob_u1 → oqb_u1, o_direct → oq_direct
         vm = ", ".join(f"{m:#x} : goto q_{n}" for n, m in marks.items())
         out.append(f"""\tchain c_output {{
 \t\ttype route hook output priority mangle; policy accept;
@@ -551,16 +632,16 @@ def generate(wg_iface: str, lists: dict[str, list[str]], upstreams: list[dict],
                 f"\tchain q_{n} {{", f"\tchain q_{n} {{\n\t\tip daddr @local4 goto oq_direct", 1))
         out.append("\tchain oq_direct {\n\t\tmeta mark set 0x0 accept\n\t}")
         out.append("\tchain oq_block {\n\t\treject with tcp reset\n\t}")
+        for k in addr_ks:
+            out.append(f"\tchain oq_a{k} {{\n\t\tmeta mark set {addr_mark(k):#x} accept\n\t}}" if k in addrs
+                       else f"\tchain oq_a{k} {{\n\t\treject with tcp reset\n\t}}")
         for u in sorted(upstreams, key=lambda x: x["num"]):
             out.append(f"\tchain oq_u{u['num']} {{\n\t\tmeta mark set {mark_for(u['num']):#x} accept\n\t}}")
         for n in alive:
             out.append(_sticky_chain(f"oqb_u{n}", n, alive))
         # MSS clamp для соединений sniproxy.py: они локальные (output), а не транзитные, поэтому
         # правило из c_forward их не видит — без него SYN объявит MSS 1460 под MTU туннеля ~1280
-        mss = [f'\t\toifname "{config.IFACE_PREFIX}{u["num"]}" tcp flags & (syn | rst) == syn '
-               f'tcp option maxseg size > {int(u.get("mtu", 1280)) - 40} '
-               f'tcp option maxseg size set {int(u.get("mtu", 1280)) - 40}'
-               for u in sorted(upstreams, key=lambda x: x["num"])]
+        mss = [_mss(f'oifname "{config.IFACE_PREFIX}{u["num"]}"', u) for u in sorted(upstreams, key=lambda x: x["num"])]
         if mss:
             out.append("\tchain c_mss_out {\n\t\ttype filter hook postrouting priority mangle; policy accept;\n"
                        + "\n".join(mss) + "\n\t}")
@@ -579,8 +660,27 @@ def generate(wg_iface: str, lists: dict[str, list[str]], upstreams: list[dict],
                # «на хосте» здесь и пакеты других программ (Tailscale метит свои 0x40000 и 0x80000)
                f"\t\t{_own_lim()} drop\n\t}}")
 
+    if addrs:
+        # «Напрямую — адрес»: подмена адреса отправителя раньше MASQUERADE сервера (iptables, srcnat): для соединения
+        # действует первая цепочка, сделавшая NAT. Только по меткам панели — пакеты других программ сюда не попадают
+        nat = []
+        for k, a in sorted(addrs.items()):
+            to = f"snat to {a['ip']}" if a.get("nat") == "snat" else "masquerade"
+            nat.append(f'\t\tmeta mark {addr_mark(k):#x} oifname "{a["dev"]}" {to}')
+        out.append("\tchain c_addr_nat {\n\t\ttype nat hook postrouting priority srcnat - 1; policy accept;\n"
+                   + "\n".join(nat) + "\n\t}")
+    # после подмены адреса: пакет с меткой адреса ушёл не через свой интерфейс или (на хосте) не с этим адресом —
+    # в никуда, а не с адреса системы. Номер адреса без пути — тоже (его метку ставит только панель)
+    out.append("\tchain c_addr_post {\n\t\ttype filter hook postrouting priority srcnat + 1; policy accept;\n"
+               + "\n".join(_addr_guard(addrs, "drop", post=True)) + "\n\t}")
+
+    if dns_to:
+        dns = "\n".join(f'\t\tiifname "{wg_iface}" ip daddr != {dns_to} {p} dport 53 dnat to {dns_to}:53'
+                        for p in ("udp", "tcp"))
+        out.append(f"\tchain c_dns {{\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n{dns}\n\t}}")
+
     post = ["\tchain c_postrouting {",
-            "\t\ttype nat hook postrouting priority srcnat; policy accept;"]
+            "\t\ttype nat hook postrouting priority srcnat - 1; policy accept;"]
     for u in sorted(upstreams, key=lambda x: x["num"]):
         if not u.get("snat"):          # SOCKS5: соединения завершает hev-socks5-tunnel, SNAT не нужен
             continue

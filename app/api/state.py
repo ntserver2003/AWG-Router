@@ -8,6 +8,7 @@ import time
 
 from .. import (awgconf, checks, config, countries, hostnet, limits, lists, notify,
                 selfupdate, totp)
+from ..checks import field
 from ..i18n import Msg
 from ..panel import (app, engine, notifier, panel_origin, panel_url, store, tls, updates)
 from ..store import Store
@@ -34,6 +35,7 @@ def _upstream_view(st: dict, u: dict, bal_members: set | None = None, bal_counts
     return {"id": u["id"], "name": u["name"], "num": u["num"],
             "iface": f"{config.IFACE_PREFIX}{u['num']}", "enabled": u.get("enabled", True),
             "fallback": u.get("fallback", "direct"), "created": u.get("created"),
+            "bind": u.get("bind") or "",                # «Подключаться с адреса» (1.25.0): пусто — основной
             **info, "health": engine.health.get(u["id"], {"state": "down"}), "effective": eff,
             "refs": Store.outbound_refs(st, "up:" + u["id"]),
             "quota": u.get("quota"), "quota_action": engine.quota_target(u) or "notify",
@@ -61,6 +63,10 @@ def _state_tag(out: dict) -> str:
     return hashlib.sha256(json.dumps(out, default=plain).encode()).hexdigest()[:20]
 
 
+def _header(req, name: str) -> str | None:
+    return req.headers.get(name) if req is not None and getattr(req, "headers", None) else None
+
+
 @app.get("/api/state")
 def get_state(req):
     """Состояние для браузера. Заголовок X-State-Tag с отпечатком прошлого ответа: ничего не изменилось —
@@ -74,9 +80,10 @@ def get_state(req):
            # демо: постоянные числа — снимки README не меняются от загрузки машины, где их снимали
            "system": {"cpu": 7.0, "cores": 2, "load": [0.14, 0.11, 0.09], "mem": [770 * 2**20, 2 * 2**30]}
            if config.DRY_RUN else hostnet.system_view(),
-           # скорость клиентов сейчас (список клиентов, 1.23.0): меняется на каждом замере — вне отпечатка
-           "speeds": engine.client_speeds()}
-    seen = req.headers.get("X-State-Tag") if req is not None and getattr(req, "headers", None) else None
+           # скорость клиентов сейчас (список клиентов, 1.23.0): меняется на каждом замере — вне отпечатка. Только когда
+           # браузер на вкладке «Клиенты» (X-Speeds: 1, решение владельца 2026-11-27): на других её не показывают
+           "speeds": engine.client_speeds() if _header(req, "X-Speeds") == "1" else {}}
+    seen = _header(req, "X-State-Tag")
     if seen and seen == out["tag"]:
         return {"same": True, "tag": out["tag"], "last_reconcile": last, **vol}
     return {**out, **vol}
@@ -134,6 +141,7 @@ def _state_view() -> dict:
         "phase": engine.phase(),
         "routing": st["routing"],
         "hosts": {"default": engine.srv.client_host(st), "choices": engine.srv.host_choices(st)},
+        "addrs": engine.addrs_view(st),         # исходящие и входящие адреса сервера (1.25.0)
         "global_effective": engine.resolve(engine.default_out(st, None), st),
         "settings": {**st["settings"], "telegram": notify.public_view(notify.cfg_of(st))},
         "country_presets": countries.view(),     # «Применить для …» и выбор страны в правиле
@@ -190,6 +198,12 @@ def put_settings(req):
                 s["shaping"] = v
             else:
                 s.pop("shaping", None)
+        if "own_src" in body:
+            with field("own_src"):
+                if v := checks.own_src(st, body["own_src"]):
+                    s["own_src"] = v
+                else:
+                    s.pop("own_src", None)
     store.mutate(fn)
     if "shaping" in body:
         engine.trigger()

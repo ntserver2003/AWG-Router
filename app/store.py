@@ -12,7 +12,7 @@ import shutil
 import threading
 import time
 
-from . import config
+from . import config, dnsaddr, srcaddr
 from .i18n import Msg, MsgError
 
 log = logging.getLogger("awgr.store")
@@ -48,7 +48,7 @@ DEFAULT_STATE = {
     "settings": {"list_update_hours": 24},
 }
 
-ID_RE = re.compile(r"^[a-z0-9_]{1,24}$")
+ID_RE = re.compile(r"^[a-z0-9_]{1,24}\Z")
 
 # Списки, чей текст вводят руками (сети и домены, до LIST_TEXT_MAX): текст лежит в своём файле texts/<id>-<метка>.txt
 # рядом с state.json, а в состоянии — только метка файла "text" и пустой "source". Так state.json маленький: он
@@ -56,7 +56,7 @@ ID_RE = re.compile(r"^[a-z0-9_]{1,24}$")
 # (snapshot(texts=True)). Прежний выпуск, запущенный на этих файлах, увидит такие списки пустыми — текст вернёт
 # загрузка резервной копии.
 TEXT_KINDS = ("manual", "domains")
-TEXT_RE = re.compile(r"^[0-9a-f]{16}$")
+TEXT_RE = re.compile(r"^[0-9a-f]{16}\Z")
 
 
 def new_id(prefix: str) -> str:
@@ -88,11 +88,13 @@ class Store:
             for k, v in DEFAULT_STATE.items():
                 self.state.setdefault(k, copy.deepcopy(v))
             self._texts = self._text_refs(self.state)
-            if self._upgrade() or not os.path.exists(path):     # нет файла — взяли запасную копию (_read)
+            moved = self._installer_host()
+            if self._upgrade() or moved or not os.path.exists(path):     # нет файла — взяли запасную копию (_read)
                 self._write()
         else:
             self.state = copy.deepcopy(DEFAULT_STATE)
             self.state["upgraded"] = list(UPGRADES)
+            Store.split_hosts(self.state)   # входящий адрес клиентов — явно с первого запуска (PUBLIC_HOST из .env)
             self._write()
 
     def _upgrade(self) -> bool:
@@ -118,7 +120,55 @@ class Store:
         if s.get("panel_dns") and "panel_dns_enc" not in s:
             s["panel_dns_enc"] = dns_enc
             changed = True
+        if Store.split_hosts(self.state):
+            changed = True
+        if srcaddr.normalize(self.state):
+            changed = True              # адрес, которого нет в списке сервера (файл правили руками): основной
         return changed
+
+    def _installer_host(self) -> bool:
+        """install.sh сменил адрес сервера (новый IP, ответ «какой адрес в конфигах»): файл client-host — прежний и
+        новый адрес. Конфиги, которые были на прежнем (входящий адрес сервера — он), переходят на новый, как до 1.25.0,
+        когда адрес клиентов брался из PUBLIC_HOST. Другой, выбранный в панели, остаётся. Файл — один раз."""
+        p = os.path.join(os.path.dirname(self.path), "client-host")
+        try:
+            with open(p, encoding="utf-8") as f:
+                old, new = (f.read().split("\n") + ["", ""])[:2]
+            os.remove(p)
+        except OSError:
+            return False
+        old, new = old.strip(), new.strip()
+        if not new or not re.fullmatch(r"[A-Za-z0-9.\-:]{1,253}", new):
+            return False
+        s = self.state.setdefault("settings", {})
+        if not s.get("client_host"):
+            Store.split_hosts(self.state)          # 1.24.0: адрес клиентов был PUBLIC_HOST — прежний
+        if s.get("client_host") not in (old, None, ""):
+            return False
+        s["client_host"] = new
+        extra = s.get("extra_hosts") if isinstance(s.get("extra_hosts"), list) else []
+        if not srcaddr.ipv4(new) and ":" not in new and new not in extra and len(extra) < 16:
+            s["extra_hosts"] = [new, *extra]
+        return True
+
+    @staticmethod
+    def split_hosts(state: dict) -> bool:
+        """Входящий адрес сервера (адрес в конфигах клиентов, 1.25.0) отдельно от адреса панели: до 1.25.0 без своего
+        «Адреса в конфигах» клиенты брали внешний адрес сервера (public_host или PUBLIC_HOST из .env), и он же — адрес
+        панели. Теперь адрес клиентов записан явно, и смена адреса панели его не трогает. Каждый запуск, а не один раз:
+        панель до 1.25.0 могла снова оставить поле пустым («Внешний адрес сервера»), и после возврата клиенты не должны
+        уйти на адрес панели. Домен в выборе остаётся: он — в «Дополнительных входящих адресах». True — поменялось."""
+        s = state.setdefault("settings", {})
+        if s.get("client_host"):
+            return False
+        h = s.get("public_host") or config.PUBLIC_HOST
+        if not h:
+            return False
+        s["client_host"] = h
+        extra = s.get("extra_hosts") if isinstance(s.get("extra_hosts"), list) else []
+        if not srcaddr.ipv4(h) and ":" not in h and h not in extra and len(extra) < 16:
+            s["extra_hosts"] = [h, *extra]
+        return True
 
     @staticmethod
     def missing_dns_enc(src: dict) -> str:
@@ -215,7 +265,8 @@ class Store:
                 d = json.load(f)
             if not isinstance(d, dict):
                 raise ValueError("state is not an object")
-            return d
+            # «Напрямую — адрес» (1.25.0): в памяти одной строкой "direct@…"; свой DNS правила — весь список в "dns"
+            return dnsaddr.from_disk(srcaddr.from_disk(d))
         try:
             return load(self.path)
         except (OSError, ValueError) as e:
@@ -231,8 +282,10 @@ class Store:
             # state.json остаётся повреждённым, и следующий запуск снова возьмёт state.json.bak
             try:
                 shutil.copyfile(self.path, self.path + ".broken")
+                os.chmod(self.path + ".broken", 0o600)      # закрытые ключи клиентов, токен бота: как state.json
                 tmp = self.path + ".restore"
                 shutil.copyfile(self.path + ".bak", tmp)
+                os.chmod(tmp, 0o600)
                 with open(tmp, "rb") as f:
                     os.fsync(f.fileno())
                 os.replace(tmp, self.path)
@@ -247,7 +300,9 @@ class Store:
         tmp = self.path + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
+            # «Напрямую — адрес» — как поймёт панель до 1.25.0: "direct" и адрес рядом (srcaddr.to_disk); в своём DNS
+            # правила — только обычные адреса, DoH и DoT — рядом (dnsaddr.to_disk)
+            json.dump(dnsaddr.to_disk(srcaddr.to_disk(state)), f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
         # прежняя версия — жёсткой ссылкой рядом (тот же файл, без копирования): её читает _read
@@ -339,6 +394,8 @@ class Store:
                     if isinstance(l, dict) and l.get("kind") in TEXT_KINDS:
                         l["source"] = self._read_text(l)
                         l.pop("text", None)
+                # «Напрямую — адрес» и свой DNS правила в копии — как на диске (прежние выпуски поймут)
+                st = dnsaddr.to_disk(srcaddr.to_disk(st))
             return st
 
     def peek(self, fn):

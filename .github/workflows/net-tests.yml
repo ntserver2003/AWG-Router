@@ -7,6 +7,7 @@
 #                                (открытое соединение остаётся на прежнем выходе);
 #   tests/container_e2e.py     — свой контейнер сервера AWG ставит правила панели до подъёма сервера, события Docker;
 #   tests/movehost_e2e.py      — перенос сервера на хост; служба awg-quick ставит правила «до панели».
+# Задание dns-set: набор «фильтра по DNS» на настоящем nftables двух ядер (tests/dns_set_check.py).
 # Задание kernel: модуль ядра AmneziaWG ставится той же командой, что у пользователей
 # (install.sh --install-kernel), и настоящий туннель идёт на нём и вперемешку с amneziawg-go.
 # awg, amneziawg-go и hev-socks5-tunnel собираются из стадий текущего Dockerfile — те же версии и флаги,
@@ -49,6 +50,15 @@ jobs:
       - name: Unit tests (the image's Python)
         run: python -W always::ResourceWarning -m unittest discover tests
 
+      # QUIC клиента и сервера есть в OpenSSL 3.5+ образа панели, а не в системной libssl машины GitHub: DoH по HTTP/3
+      # (tests/test_doh_http.py, H3Test) — в самом базовом образе из Dockerfile; пропуск там — ошибка (AWGR_TEST_H3)
+      - name: DoH over HTTP/2 and HTTP/3 (the panel image's OpenSSL)
+        run: |
+          img=$(sed -n 's/^FROM \(python:[^ ]*\).*/\1/p' Dockerfile | head -1)
+          docker run --rm -e PYTHONDONTWRITEBYTECODE=1 -e AWGR_TEST_H3=1 -v "$PWD:/w:ro" -w /w "$img" sh -c \
+            'apk add -q --no-cache openssl >/dev/null && python3 -c "import ssl; print(ssl.OPENSSL_VERSION)" &&
+             python3 -W always::ResourceWarning -m unittest tests.test_doh_http -v'
+
   net:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -90,6 +100,11 @@ jobs:
         if: always()
         run: sudo env PATH="$RUNNER_TEMP/bin:$PATH" PYTHONPATH="$RUNNER_TEMP/py:." "$(which python)" tests/netns_e2e.py
 
+      - name: Server outgoing addresses (addrs_e2e.py)
+        # 1.25.0: «Напрямую — адрес», защита, выходы AWG и SOCKS5 со второго адреса
+        if: always()
+        run: sudo env PATH="$RUNNER_TEMP/bin:$PATH" PYTHONPATH="$RUNNER_TEMP/py:." "$(which python)" tests/addrs_e2e.py
+
       - name: Real AmneziaWG tunnel (awg_real_e2e.py)
         if: always()
         run: sudo env PATH="$RUNNER_TEMP/bin:$PATH" PYTHONPATH="$RUNNER_TEMP/py:." "$(which python)" tests/awg_real_e2e.py
@@ -121,6 +136,33 @@ jobs:
         # последним: ставит awg-quick@awg0 на саму машину (одноразовую)
         if: always()
         run: sudo env PATH="$RUNNER_TEMP/bin:$PATH" PYTHONPATH="$RUNNER_TEMP/py:." "$(which python)" tests/movehost_e2e.py
+
+  dns-set:
+    # «Фильтр по DNS» на настоящем nftables (tests/dns_set_check.py): повторная запись адреса обновляет его срок в наборе,
+    # пакеты к нему ни разу не проходят мимо набора, resync — одной транзакцией. Две машины: на 22.04 ядро 6.8 (повторный
+    # add element срок не продлевает вовсе — адрес выпадал через 30 минут, Е2 проверки исправлений П31), на 24.04 — 7.x
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: "3.15"
+
+      - name: nftables
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nftables >/dev/null
+          nft --version
+          uname -r
+
+      - name: DNS filter set on the real kernel (dns_set_check.py)
+        run: sudo unshare -n "$(which python)" tests/dns_set_check.py
 
   kernel:
     # Не держит выпуск: сборка DKMS зависит от PPA Amnezia и ядра машины GitHub. Падение видно в прогоне

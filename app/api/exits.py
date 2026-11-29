@@ -121,16 +121,19 @@ def add_upstream(req):
         u.update({k: v for k, v in rates.items() if v})
         if quic and pc.kind == "socks5":
             u["quic"] = True
+        with field("bind"):                     # «Подключаться с адреса» (1.25.0); пусто — основной
+            if b := checks.bind(st, body.get("bind")):
+                u["bind"] = b
         st["upstreams"].append(u)
         if body.get("make_default") and st["routing"]["default"] in ("direct", "block"):
             st["routing"]["default"] = "up:" + u["id"]
         with field("routing"):
             ch = apply_exit_routing(st, u["id"], body["routing"], name) if body.get("routing") else (None, None)
         return u["id"], ch
-    uid, ch = store.mutate(fn)
+    (uid, ch), changed = routing.mutate_paths(fn)
     _after_exit_routing(ch)
     engine.trigger()
-    return {"id": uid}
+    return {"id": uid, **routing.reconnect(changed)}
 
 
 @app.get("/api/upstreams/{uid}/config")
@@ -176,6 +179,12 @@ def edit_upstream(req, uid):
         if "fallback" in body:
             with field("fallback"):
                 u["fallback"] = checks.fallback(st, uid, body["fallback"])
+        if "bind" in body:
+            with field("bind"):
+                if b := checks.bind(st, body["bind"]):
+                    u["bind"] = b
+                else:
+                    u.pop("bind", None)
         if body.get("config"):
             pc = checks.exit_config(body["config"])
             # тип выхода не меняется: у AWG и SOCKS5 разные туннели, проверки и поля — это новый выход
@@ -210,9 +219,10 @@ def edit_upstream(req, uid):
             with field("routing"):
                 return apply_exit_routing(st, uid, body["routing"], u["name"])
         return None, None
-    _after_exit_routing(store.mutate(fn))
+    ch, changed = routing.mutate_paths(fn)
+    _after_exit_routing(ch)
     engine.trigger()
-    return {"ok": True}
+    return {"ok": True, **routing.reconnect(changed)}
 
 
 @app.delete("/api/upstreams/{uid}")
@@ -259,12 +269,12 @@ def del_upstream(req, uid):
             st["lists"] = [x for x in st["lists"] if x["id"] != own]
             return own
         return None
-    own = store.mutate(fn)
+    own, changed = routing.mutate_paths(fn)
     if own:
         lists.delete_cidrs(own)
     engine.traffic.forget_out(uid)
     engine.trigger()
-    return {"ok": True}
+    return {"ok": True, **routing.reconnect(changed)}
 
 
 @app.post("/api/probe")

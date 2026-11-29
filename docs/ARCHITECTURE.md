@@ -28,10 +28,11 @@ namespace, and enters the network of the AWG container with `nsenter`.
 |---|---|
 | Start | `app/main.py` (`python3 -m app.main`) |
 | Shared objects: state, engine, HTTPS, notifications, the web app | `app/panel.py` |
-| API by topic | `app/api/`: `auth` (login, sessions, 2FA, `same_origin`), `clients` (clients, limits, masking, the client's page `/s/…`), `exits`, `routing` (rules, lists, route check), `server` (AWG server, engine, HTTPS, updates), `state` (`/api/state`, settings), `backup`, `telegram` (settings and bot control) |
+| API by topic | `app/api/`: `auth` (login, sessions, 2FA, `same_origin`), `clients` (clients, limits, masking, the client's page `/s/…`), `exits`, `routing` (rules, lists, route check), `addrs` (the windows of Routing → Server addresses, 1.25.0), `server` (AWG server, engine, HTTPS, updates), `state` (`/api/state`, settings), `backup`, `telegram` (settings and bot control) |
+| Server addresses (1.25.0) | `app/srcaddr.py` (the "Direct — address" value in memory, on disk and in backups, every place an exit is chosen), `app/engine/addrs.py` (adding, checking and removing addresses, Docker networks), `app/srcnet.py` (the panel's own connections from a chosen address), `app/ctflush.py` (closing connections whose path changed) |
 | Input checks, one per kind of thing | `app/checks.py`; the server's client settings in `users.py` |
-| Engine (`Engine`, one class in parts) | `app/engine/`: `__init__` (the pass, loops, events), `tunnels` (exits' tunnels, health, traffic, quotas), `routes` (routing decisions, nftables, ip rule), `sni` (domain rules, QUIC by name), `dns` (DNS on the server), `server` (AWG server, kernel module, rules "before the panel"), `speed` (`tc`), `diag` (exit check, route check), `common` |
-| Interface | `app/static/js/`, loaded in the order of `index.html`: `core.js` first (helpers, API, state, header, windows), a file per tab (`overview`, `clients`, `routing` — rules and the rule window with its lists, also used for a client's own rules, `clientrules` — the Client rules section of Routing (1.24.0), `exits`, `server`, `system`, `settings` — Telegram, password, backup); a window over a window (the rule window over the client window) is the second `dialog`, `#modal2`, `start.js` last; texts in `i18n.js`; the light or dark theme — `theme.js` in `<head>` (also on the client's page) |
+| Engine (`Engine`, one class in parts) | `app/engine/`: `__init__` (the pass, loops, events), `tunnels` (exits' tunnels, health, traffic, quotas), `routes` (routing decisions, nftables, ip rule), `sni` (domain rules, QUIC by name), `dns` (DNS on the server), `server` (AWG server, kernel module, rules "before the panel"), `addrs` (server addresses), `speed` (`tc`), `diag` (exit check, route check), `common` |
+| Interface | `app/static/js/`, loaded in the order of `index.html`: `core.js` first (helpers, API, state, header, windows), `addrs.js` (server addresses: Direct — address in exit choices, the Server fields and Routing → Server addresses), a file per tab (`overview`, `clients`, `routing` — rules and the rule window with its lists, also used for a client's own rules, `clientrules` — the Client rules section of Routing (1.24.0), `exits`, `server`, `system`, `settings` — Telegram, password, backup); a window over a window (the rule window over the client window) is the second `dialog`, `#modal2`, `start.js` last; texts in `i18n.js`; the light or dark theme — `theme.js` in `<head>` (also on the client's page) |
 
 ## The AWG server ("Target")
 
@@ -111,6 +112,48 @@ where packets arrive. `sniproxy.py` passes `j` in `RULE_LIM_MASK` of its sockets
 proxy uses it only once a ruleset with `rl_lab` is in (`_rlim_key`), and `c_guard_post` drops packets still carrying
 it. Numbers `j` are kept between passes (`Engine.rule_limits`).
 
+### Server addresses (1.25.0)
+
+Incoming addresses only change what goes into client configs (`settings.client_host`, `extra_hosts`, a client's own
+`chost`); since 1.25.0 `client_host` is always written (`Store.split_hosts`), so the panel address
+(`settings.public_host`, `PUBLIC_HOST`, the TLS domain) no longer moves clients. `install.sh` hands its own address
+change to the panel once through `data/client-host` (`Store._installer_host`).
+
+Outgoing addresses (`settings.out_hosts`, the main one `out_main`, "" — the system address):
+
+- In memory every exit field (`srcaddr.slots`: Default, rules, their fallbacks and quota actions, clients, exits'
+  fallbacks and quota actions, the Telegram path) can be `direct@<ip>` or `direct@system`; plain `direct` is the main
+  address. On disk and in backups it is `direct` plus `<field>_src` (`srcaddr.to_disk` / `from_disk`), so 1.24 reads
+  Direct and sends it from the system address. An exit's `bind` is the address it connects from. `srcaddr.normalize`
+  turns an unknown address into the main one and reports where (backup restore, a removed address).
+- `Engine.resolve` gives `direct` (the system address), an `nftgen.Addr` or `block`: an address is used only while
+  its state is `ok` and its path is live (`_addr_live`); otherwise the traffic is blocked, never sent from another
+  address. An exit whose `bind` doesn't work counts as down and follows its fallback.
+- Address K (1..`ADDR_MAX`) has the mark `ADDR_MARK_BASE + K`, an `ip rule` `ADDR_PRIO_BASE + K` and a table
+  `ADDR_TABLE_BASE + K`. Host mode: the address on the WAN interface (label `<dev>:awgr`, recorded in `data/addrs.json`
+  and `data/own-addrs` for uninstall), `default via gw dev wan src IP` in the table and `snat` in `c_addr_nat`
+  (`srcnat - 1`, before Docker's and the system's masquerade). Container mode: a Docker network
+  `zz-awgr-out-K` with `com.docker.network.host_ipv4`, attached to the AWG container with the lowest gateway
+  priority; if Docker makes it the container's default anyway, the panel detaches it and marks the address failed.
+  Guards: `c_forward` rejects a marked packet leaving through the wrong interface or with an unknown mark in the
+  range; `c_addr_post` (`srcnat + 1`) drops it after NAT when the sender isn't the address. While rules are put in
+  before the panel (`awgr-hold`), address marks block.
+- States (`addr_rt`): `checking` → `ok` (the path probe through the mark sees the same address as a probe bound to
+  it), `failed` after two failed checks of an address that worked (events and Telegram `addr_down`/`addr_up`),
+  `bad` — never worked, taken out of the system until the Server tab is saved again. An incoming IP that equals the
+  public address or what an outgoing address is seen as counts as present (1:1 NAT, AWS).
+- An exit connecting from an address carries its mark: `FwMark` in the AmneziaWG config (`awgconf.with_fwmark`),
+  `mark` in hev-socks5-tunnel, `SO_MARK` in the SOCKS5 health check.
+- DNS on the server asks with the address's mark too; its fallback DNS for Direct (`direct_fallback`, when the DNS
+  servers don't answer) covers every Direct path — mark 0 and the address marks (`addr_marks`) — each with its own
+  state (`dnsproxy.DirectPath`), always from the same address.
+- The panel's own connections (updates, lists, lego through `srcnet.ConnectProxy`, `install.sh` via `AWGR_FROM`) go
+  from `settings.own_src` while it works, else from the system address (`Engine.own_src`).
+- A manual change of an exit choice (`api.routing.mutate_paths`) compares every client's path before and after
+  (`Engine.paths`); only connections whose path changed are closed: `ctflush.py` in the AWG network (conntrack over
+  netlink, by client and destination), `sniproxy.drop` for the domain handler, QUIC verdicts of clients whose domain
+  rules changed. Balancing moves and fallbacks never close anything.
+
 ## Domain rules
 
 Domain rules can lead to any exit. nftables redirects TCP 80/443 of such clients to
@@ -124,21 +167,40 @@ the path is chosen, data is relayed inside the kernel (`splice`), so Python only
 QUIC (UDP 443) of these clients is read by name too: the first packets of a new connection go to a kernel
 queue (`nfqueue.py`, netlink without libraries), `quic.py` decrypts the Initial packets (their keys come from
 the connection ID in the header, RFC 9001 / 9369), puts the ClientHello together from CRYPTO frames and
-`sniproxy.py` answers with a mark: the exit's tunnel (an AmneziaWG exit, or a SOCKS5 exit with "Let QUIC
+`sniproxy.py` answers with a mark: the exit's tunnel (an AmneziaWG exit, or a SOCKS5 exit with "Let QUIC (HTTP/3)
 through the proxy", where it goes over UDP ASSOCIATE), the main table (Direct), a reject (Block and other SOCKS5
 exits: the browser falls back to TCP, where the proxy gets the name) or "pass" to the address rules. A SOCKS5
 exit without that box rejects UDP 443 for everyone routed to it, not only for domain rules. The decision,
 "pass" included, goes into the conntrack mark for the rest of the connection. A ClientHello that doesn't come together in time
 and QUIC that isn't Initial are rejected; no listener (`bypass`) or no `nft_queue` in the kernel means QUIC is
-blocked for these clients, as before.
+blocked for these clients, as before. Where no panel runs the handler — the rules before the tunnels, the rules before
+the panel and the rules left when it stops — TCP 80/443 and UDP 443 of these clients are blocked
+(`nftgen.generate(sni_wait=True)`), so the sites of their domain rules never go by the address rules meanwhile.
 
+While DNS on the server is on, every DNS query of the clients goes to it: the ruleset has a `c_dns` chain (`nat`
+prerouting, `dstnat`) that redirects UDP and TCP port 53 from the clients' interface to any other address to
+`dnsproxy.py` (`Engine.dns_redirect`, `nftgen.generate(dns_to=…)`). It is in the rules before the panel too, so while the
+panel restarts names don't resolve rather than go another way.
 DNS on the server (`dnsproxy.py`) resolves names from domain rules through the rule's exit. With the DNS
-filter setting, only addresses that it returned for those names (the `dom4` set with timeouts, refilled after
-every rebuild of the table) are redirected to the handler.
-On the direct path only, when the encrypted shared servers don't answer (DoH/DoT cut from the server's country),
-it asks the country's local DNS by plain DNS (`direct_fallback`, from `countries.py` by the server's country) and
-skips the encrypted servers for `DIRECT_RETRY`, then tries them again with one query in the background; paths
-through an exit and names of a domain rule without a path (its exit down or "Block") never fall back.
+filter setting, only addresses that it returned for those names (the `dom4` set with timeouts, written by one nft
+transaction per batch that also renews the timeout of an address already there, refilled after every rebuild of the
+table and kept over a restart in `data/dns-set.json`) are redirected to the handler. For `DOM_WIDE_SECS` (30 min)
+after the filter is turned on and after domain rules change in the settings (`Engine.dom_wide`, the deadline in
+`data/dom-wide.json`) all web of clients with domain rules goes to the handler, as without the filter: devices keep
+using addresses from their cache that aren't in the set.
+On the direct path only, when the shared servers don't answer (DoH/DoT is often cut in Russia, China and Iran), it
+asks the fallback DNS (`direct_fallback`: **Server → DNS → Fallback DNS for "Direct"**, `settings.fallback_dns_on` and
+`fallback_dns`; **Apply for …** fills in the country's DNS) and skips the shared servers for `DIRECT_RETRY`, then tries
+them again with one query in the background; a fallback that doesn't answer is skipped the same way. Paths through an
+exit and names of a domain rule without a path (its exit down or "Block") never fall back.
+A rule's own DNS and the fallback DNS are entries (`app/dnsaddr.py`): an IPv4 (plain DNS), `https://name/path` (DoH over
+HTTP/2 or HTTP/1.1, whichever the server picks; `app/dohttp.py`), `h3://name/path` (DoH over HTTP/3 only) or
+`tls://name` (DoT), each asked exactly as written (`dnsproxy.srv`). A service name on the Direct path from the system
+address is resolved by the panel (`Engine.dns_lookup`) and passed as `tls://name#ip`; on a path through an exit or
+**Direct — address** dnsproxy.py looks it up the same way (`_name_addr`): the shared DNS servers through that exit or from
+that address (from an address also the fallback entries that are addresses, then the shared servers as plain DNS, when
+they don't answer encrypted), so the lookup never leaves past the exit or from another address. On disk and in backups a rule's `dns` keeps the plain addresses only,
+the whole list goes to `dns_all` (`dnsaddr.to_disk` / `from_disk`), so an older panel asks the usual servers instead.
 
 The panel looks at the handler every second: it touches a heartbeat file every second, and a handler that
 exited or stopped touching it for `SNI_HANG` seconds is restarted. While it is down, redirected connections are
@@ -185,6 +247,12 @@ Every string exists in four languages (ru, en, zh, fa) in `app/static/i18n.js`; 
 `Msg("key", **params)` and the browser translates it. Telegram texts are in `notify.TEXTS` and `tgbot.py`; when the bot
 has to show a panel message (an error), `app/uitext.py` reads the same dictionaries from `i18n.js`.
 
+Questions before an action are the panel's own, never the browser's `confirm()` (1.25.0): `ask()` in `core.js` puts a
+button-on-the-page question into the bar `#askbar` above `main` (polling redraws only `main`) and a button-in-a-window
+question into that window's footer. Unsaved changes on Routing and Server keep the tab and light up its save bar; what
+saving the Server tab does (restart, AmneziaVPN app clients, addresses that move) is listed in that bar, and fields
+whose change needs new client configs say so in orange under the field.
+
 ## Other parts
 
 | Module | What it does |
@@ -192,7 +260,9 @@ has to show a panel message (an error), `app/uitext.py` reads the same dictionar
 | `tlsmgr.py`, `tlsconf.py`, `webfront.py` | HTTPS: Let's Encrypt (lego; HTTP-01 on port 80 or through a web server, DNS-01 through Cloudflare), own certificate |
 | `notify.py`, `tgbot.py` | Telegram notifications and control (every Bot API request goes through `notify.Paths`: the chosen path, then other working exits — never Direct after an exit; "Turn on the bot" is the main switch); clients who opened their invitation see their own access in a private chat (bindings in `data/tgbot.json`, checked against the personal link's key on every message) and, if on, get reminders about the end date and the limit (`Notifier.client_fn` → `Bot.remind`, sent by the `tgbot-remind` thread) |
 | `socks.py`, `health.py`, `probe.py` | SOCKS5 exit health checks and external IP probe |
-| `countries.py` | Ready rules for Russia, China and Iran: the country's domain zones and DNS (the **Apply for …** buttons on Overview and Routing, the local DNS of the direct path in `dnsproxy.py`) |
+| `countries.py` | Ready rules for Russia, China and Iran: the country's domain zones and DNS (the **Apply for …** buttons on Overview and Routing; the button also sets it as the fallback DNS for Direct) |
+| `dnsaddr.py` | Entries of a rule's own DNS and of the fallback DNS (IPv4, DoH, DoT): parsing, service names, the disk form older panels understand |
+| `dohttp.py` | DoH over HTTP/2 (own frames over `ssl`, chosen by ALPN) and over HTTP/3 (`h3://`: QUIC of the system's OpenSSL 3.2+ through `ctypes`, in its own threads) for `dnsproxy.py` |
 | `selfupdate.py`, `updates.py` | Update check and self-update from GitHub releases |
 | `awgconf.py`, `awgserver.py`, `cps.py` | AmneziaWG configs and the I1–I5 masking templates |
 | `tgreq.py` | A request through an exit (Telegram, list downloads, a name's address), run inside the AWG server's network with the exit's mark |

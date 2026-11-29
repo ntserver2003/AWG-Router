@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import threading
 import time
 
-from .. import balance, config, nftgen, shaping, system
+from .. import balance, config, nftgen, shaping, srcaddr, system
 from ..i18n import Msg
 from ..store import Store
 from .common import RUN_DIR, log
 
 ROUTES_EVERY = 60                                # маршруты таблиц выходов ставятся заново не реже, с
+# З10: после включения «фильтра по DNS» и после новых правил по доменам — столько перехват всех 80/443 и QUIC их клиентов,
+# как без фильтра (= dnsproxy.SET_MIN: столько устройство может ходить по адресу сайта из своего кэша, не спрашивая DNS)
+DOM_WIDE_SECS = 1800
+CTFLUSH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ctflush.py")
 
 
 class RoutesMixin:
@@ -19,15 +25,29 @@ class RoutesMixin:
 
     # --------------------------------------------------------------- policy
     def resolve(self, out: str, st: dict, depth: int = 0):
-        """Выход из настроек → фактический: 'direct' | 'block' | номер туннеля."""
-        if out in ("direct", "block"):
-            return out
+        """Выход из настроек → фактический: 'direct' (с адреса системы) | Addr (с дополнительного исходящего адреса,
+        1.25.0) | 'block' | номер туннеля."""
+        if out == "block" or (out == "direct" and not srcaddr.main(st)):
+            return out                  # «Напрямую» с адреса системы — как до 1.25.0
+        if srcaddr.is_direct(out):
+            return self.direct_out(out, st)
         if depth > 6:
             return "block"
         if out.startswith("up:"):
             u = Store.upstream(st, out[3:])
             if not u:
                 return "block"
+            if u.get("enabled", True) and getattr(self, "_holding", None) == threading.get_ident():
+                # правила до запуска туннелей (_hold_rules): туннелей в новой сети ещё нет, проверка выхода — о
+                # прежней сети (контейнер умер посреди прохода, П17) — блок, а не резерв
+                return "block"
+            if u.get("enabled", True) and srcaddr.bind_of(st, u) != srcaddr.SYSTEM and not self.bind_ok(st, u):
+                if self.bind_pending(st, u):
+                    # адрес ещё не проверен или его путь ещё не встал (перезапуск сервера, перезагрузка, первый проход):
+                    # выход «подключается» — блок, а не резерв (П12 полной проверки 1.25.0, как решения Н1 и Г1)
+                    return "block"
+                # адрес, с которого выход подключается к своему серверу, не работает: выход — неработающий, его резерв
+                return self.resolve(u.get("fallback") or "direct", st, depth + 1)
             known = u["id"] in self.health     # нет записи: проверки ещё не было (первый проход после запуска панели)
             h = self.health.get(u["id"], {})
             if u.get("enabled", True) and h.get("healthy"):
@@ -43,6 +63,43 @@ class RoutesMixin:
                 return "block"
             return self.resolve(u.get("fallback") or "direct", st, depth + 1)
         return "block"
+
+    def direct_out(self, out: str, st: dict):
+        """«Напрямую» (основной исходящий адрес) или «Напрямую — адрес» → 'direct' (адрес системы) | Addr | 'block':
+        адрес не работает или его путь ещё не стоит (сеть Docker, ip rule, подмена адреса) — блок, а не адрес системы:
+        молча с другого адреса ничего не уходит (решение владельца 2026-11-26)."""
+        a = srcaddr.split(out)[1] or srcaddr.main(st) or srcaddr.SYSTEM
+        if a == srcaddr.SYSTEM:
+            return "direct"
+        live = getattr(self, "_addr_live", None) or {}
+        k = next((k for k, x in live.items() if x.get("ip") == a), None)
+        if k is None or not self.addr_ok(a):
+            return "block"
+        return nftgen.Addr(a, k)
+
+    def bind_ok(self, st: dict, u: dict) -> bool:
+        """Выход может подключиться к своему серверу: с адреса системы — всегда, с исходящего адреса — если тот
+        работает и его путь стоит (иначе туннель стучится в никуда: маршрут адреса — unreachable)."""
+        b = srcaddr.bind_of(st, u)
+        if b == srcaddr.SYSTEM:
+            return True
+        return isinstance(self.direct_out(srcaddr.PFX + b, st), nftgen.Addr)
+
+    def bind_pending(self, st: dict, u: dict) -> bool:
+        """Адрес «Подключаться с адреса» выхода ещё не сказал, работает ли: не проверялся, проверяется, или работает,
+        а его путь ещё не встал. Не работает (failed, bad) — нет: тогда выход лежит, и действует его резерв."""
+        b = srcaddr.bind_of(st, u)
+        return b != srcaddr.SYSTEM and not self.bind_ok(st, u) and self.addr_state(b) not in ("failed", "bad")
+
+    def exit_mark(self, st: dict, u: dict) -> int:
+        """Метка внешних пакетов туннеля выхода («Подключаться с адреса»): 0 — адрес системы, иначе метка адреса."""
+        b = srcaddr.bind_of(st, u)
+        if b == srcaddr.SYSTEM:
+            return 0
+        k = self.addr_slot(b)
+        if not k:                       # адресов больше, чем номеров: не бывает (srcaddr.OUT_HOSTS_MAX = ADDR_MAX)
+            raise system.SysError(Msg("addr.no_slot", addr=b))
+        return nftgen.addr_mark(k)
 
     def policy_for(self, st: dict, pk: str | None) -> dict:
         """Политика в терминах настроек (до резолва), с учётом настроек клиента."""
@@ -92,7 +149,8 @@ class RoutesMixin:
         """Среди выходов есть включённый, который ещё не ответил (только что запущен, проверки ещё не было): пока
         рабочих нет — блок, а не резерв (решение Н1 и Г1: с резервом «Напрямую» клиенты шли бы мимо выхода)."""
         return any(u["id"] in ids and u.get("enabled", True) and
-                   (u["id"] not in self.health or self.health[u["id"]].get("state") == "connecting")
+                   (u["id"] not in self.health or self.health[u["id"]].get("state") == "connecting"
+                    or self.bind_pending(st, u))
                    for u in st["upstreams"])
 
     @staticmethod
@@ -288,10 +346,18 @@ class RoutesMixin:
         """Общая и личные политики для nftables и sniproxy.py: правила по адресам — с выходом
         после резолва; правила со списками доменов — отдельно (их выход резолвит sniproxy-конфиг).
         labels (по умолчанию — labels_on): у политики номера её правил (slots — у правил по адресам, dslots — по
-        доменам; номер — место правила среди включённых правил клиента) для учёта трафика по правилам."""
-        dl = self.domain_lists(st)
+        доменам; номер — место правила среди включённых правил клиента) для учёта трафика по правилам.
+        В проходе (reconcile, после балансировки) — один раз на набор входов: посредник, DNS и правила спрашивали их
+        3–4 раза (проверка 1.25.0); правила «до панели» (_holding) — всегда заново."""
         if labels is None:
             labels = self.labels_on()
+        memo, key = getattr(self, "_pol_memo", None), None
+        if memo and memo["st"] is st and memo["tid"] == threading.get_ident() \
+                and getattr(self, "_holding", None) is None:
+            key = (labels, self.limits_on())
+            if key in memo["v"]:
+                return memo["v"][key]
+        dl = self.domain_lists(st)
         rl = self.rule_limits(st) if labels else {}
 
         def conv(pol: dict, pk: str | None) -> dict:
@@ -343,6 +409,8 @@ class RoutesMixin:
             pol = self.policy_for(st, c["public_key"])
             if pol["custom"] or pol["balanced"] or pol.get("rbal"):
                 cps[c["ip"]] = conv(pol, c["public_key"])
+        if key is not None:
+            memo["v"][key] = (gp, cps)
         return gp, cps
 
     def _up_list(self, st: dict) -> list[dict]:
@@ -360,20 +428,46 @@ class RoutesMixin:
         return ups
 
     def build_ruleset(self, t: system.Target, st: dict, sniff_port: int | None = None, quic: bool = False,
-                      hold: bool = False) -> str:
+                      hold: bool = False, sni_wait: bool = False) -> str:
         """quic — первые пакеты QUIC клиентов с правилами по доменам в очередь sniproxy.py (если
         ядро это умеет — иначе QUIC у них блокируется, как раньше). hold — как будто ни одного туннеля
         ещё нет (правила «до панели», _save_hold): трафик на выходы — в блок, «напрямую» — напрямую. Правила «до
-        панели» — без меток учёта по правилам: их ставит nft самого сервера, а ядро и nft там могут их не знать."""
+        панели» — без меток учёта по правилам: их ставит nft самого сервера, а ядро и nft там могут их не знать.
+        sni_wait (и hold) — посредника нет, потому что нет панели: правила до туннелей (_hold_rules), остановка
+        панели (shutdown); у клиентов с правилами по доменам TCP 80/443 и QUIC — в блок (З2). Посредник, который упал
+        при работающей панели (_sync_sni → None), — не здесь: там правила по доменам не действуют, как раньше."""
         labels = self.labels_on() and not hold
         gp, cps = self._policies(st, labels)
         used = {lid for p in [gp, *cps.values()] for l, _ in p["rules"] for lid in l}
         lst = {lid: self._cidrs(lid) for lid in used}
+        wide = self.dom_wide(st)            # каждый раз, и без посредника: следит за галочкой и правилами (З10)
         return nftgen.generate(t.iface, lst, [] if hold else self._up_list(st), gp, cps, sniff_port,
                                frozenset() if hold else self.sticky_nums(),
-                               dom_filter=sniff_port is not None and self.dom_filter_on(st), quic=quic,
+                               dom_filter=sniff_port is not None and self.dom_filter_on(st) and not wide, quic=quic,
                                strict=sniff_port is None and self.strict(st), slots=self._sniff_slots, labels=labels,
-                               limits=self.limit_rates(st) if labels else None)
+                               limits=self.limit_rates(st) if labels else None,
+                               # правила «до панели» — без путей адресов: после перезагрузки их ip rule ещё нет
+                               addrs=None if hold else (getattr(self, "_addr_live", None) or {}),
+                               dns_to=self.dns_redirect(t, st), sni_wait=sniff_port is None and (hold or sni_wait))
+
+    def dns_redirect(self, t: system.Target, st: dict) -> str | None:
+        """Куда перенаправлять DNS клиентов (П5): адрес сервера в туннеле, пока включён «DNS на сервере», — и когда
+        dnsproxy.py сейчас не работает (панель перезапускается): имена тогда не разрешаются, но и мимо не уходят."""
+        if not st["settings"].get("panel_dns"):
+            return None
+        try:
+            la = self.tunnel_addr(t)
+        except Exception:  # noqa: BLE001 — интерфейса ещё нет (сервер поднимается)
+            la = None
+        if la:
+            return la[0]
+        # у интерфейса ещё нет адреса (сервер поднимается) — тот, что у него будет, из Address конфига сервера: иначе до
+        # следующего прохода DNS клиентов шёл бы куда угодно мимо выхода (независимая проверка исправлений З)
+        from .. import awgserver, users
+        try:
+            return users.panel_dns_addr(awgserver.parse(t.read_file(t.conf_path) or ""))
+        except Exception:  # noqa: BLE001
+            return None
 
     def limit_rates(self, st: dict) -> dict[int, tuple[int, int]]:
         """Ограничения скорости правил для nftgen: {номер j: (к клиентам, от клиентов) байт/с; 0 — без ограничения}."""
@@ -390,6 +484,10 @@ class RoutesMixin:
         правилами по доменам, а посредника нет."""
         if sniff is not None or not self.strict(st):
             return False
+        return self.domain_rules_on(st)
+
+    def domain_rules_on(self, st: dict) -> bool:
+        """Есть клиенты, у которых правила по доменам что-то меняют (им нужен посредник)."""
         gp, cps = self._policies(st)
         return any(p.get("domain") for p in [gp, *cps.values()])
 
@@ -403,11 +501,183 @@ class RoutesMixin:
         действовали бы совсем — тогда перехват, как без фильтра."""
         return self.dom_filter(st) and (self.dns_state or {}).get("state") == "on"
 
+    def dom_wide(self, st: dict) -> bool:
+        """З10: «фильтр по DNS» только что включили (галочка или DNS на сервере) или правила по доменам изменились так, что
+        у клиентов могли появиться новые сайты (правило, его выход, «По умолчанию», клиент со своими правилами, список в
+        правиле, новое содержимое списка), — DOM_WIDE_SECS перехват всех 80/443 и QUIC клиентов с правилами по доменам,
+        как без фильтра. Устройство, которое узнало адрес сайта раньше, ходит по нему из своего кэша, не спрашивая DNS,
+        и адреса нет в наборе: без этого сайт шёл бы мимо обработчика (с «Напрямую» — с адреса сервера). Набор тем
+        временем наполняется ответами DNS, как всегда. Что было и срок — в dom-wide.json рядом с состоянием: переживают
+        перезапуск панели; файла нет (первый запуск с этим, обновление с 1.24.0 — набора с прошлого запуска тоже нет) —
+        как будто фильтр был выключен. Только настройки, не состояние выходов: правила «до панели» и при остановке видят
+        то же, и перезапуск панели не открывает окно. True — перехват всего."""
+        on = self.dom_filter(st)
+        sig = self._dom_sig(st) if on else []
+        now = time.time()
+        w = getattr(self, "_dom_w", None)
+        if w is None:
+            w = self._dom_w = self._load_wide() or {"on": False, "sig": [], "until": 0.0, "first": True}
+        until = w["until"] if on else 0.0
+        if on and (not w["on"] or not set(sig) <= set(w["sig"])):
+            until = now + DOM_WIDE_SECS
+            log.info("DNS filter: turned on or new domain rules, all web of their clients goes to the handler for %d min",
+                     DOM_WIDE_SECS // 60)
+        new = {"on": on, "sig": sig, "until": until}
+        if new != w:
+            self._dom_w = new
+            self._save_wide(new)
+        return on and now < until
+
+    def _dom_sig(self, st: dict) -> list[tuple[str, ...]]:
+        """Правила по доменам в настройках: (клиент или «*» — общие правила, список, версия его файла, выход, балансировка)
+        и (клиент или «*», «», «», «По умолчанию», «»). Только настройки: по состоянию выходов (подключается, лежит)
+        правило то выбрасывается, то возвращается (_policies), и каждый запуск панели открывал бы окно."""
+        dl = self.domain_lists(st)
+        g = st["routing"]
+
+        def rules_of(rules) -> list[tuple[str, ...]]:
+            return [(lid, self._list_ver(lid), str(r.get("outbound")), ",".join(map(str, r.get("balance") or ())))
+                    for r in rules or () if r.get("enabled", True) for lid in r.get("lists") or () if lid in dl]
+        glob = rules_of(g.get("rules"))
+        out = {("*", *x) for x in glob}
+        if glob:
+            out.add(("*", "", "", str(g.get("default")), ""))
+        for pk, cp in (st.get("clients") or {}).items():
+            own = rules_of(cp.get("rules")) if cp.get("rules_mode") == "custom" else []
+            out |= {(pk, *x) for x in own}
+            if own or (glob and cp.get("rules_mode") != "custom"):
+                o = cp.get("outbound") or "inherit"
+                if o != "inherit" or own:
+                    out.add((pk, "", "", str(g.get("default")) if o == "inherit" else str(o), ""))
+        return sorted(out)
+
+    def _list_ver(self, lid: str) -> str:
+        """Версия файла списка доменов — по содержимому (ежедневное обновление переписывает файл и без перемен);
+        считается заново, только когда файл изменился."""
+        from .. import domains
+        import hashlib
+        path = domains.path_for(lid)
+        try:
+            s = os.stat(path)
+        except OSError:
+            return ""
+        memo = self.__dict__.setdefault("_lver", {})
+        key = (s.st_mtime_ns, s.st_size, s.st_ino)
+        if lid in memo and memo[lid][0] == key:
+            return memo[lid][1]
+        h = hashlib.sha256()
+        try:
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+        except OSError:
+            return ""
+        memo[lid] = (key, h.hexdigest()[:16])
+        return memo[lid][1]
+
+    def _wide_path(self) -> str:
+        store = getattr(self, "store", None)
+        return os.path.join(os.path.dirname(store.path) if store is not None else config.DATA_DIR, "dom-wide.json")
+
+    def _load_wide(self) -> dict | None:
+        try:
+            with open(self._wide_path()) as f:
+                d = json.load(f)
+            return {"on": bool(d["on"]), "sig": sorted(tuple(map(str, x)) for x in d["sig"]),
+                    "until": float(d["until"])}
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def _save_wide(self, w: dict) -> None:
+        path = self._wide_path()
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(w, f)
+            os.replace(tmp, path)
+        except OSError:
+            log.warning("could not save %s", path)
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
     def quic_wanted(self, sniff: int | None) -> bool:
         """Очередь QUIC в наборе правил: посредник работает и поднял её, а ядро её принимает."""
         if sniff is None or self._quic_nft is False:
             return False
         return config.DRY_RUN or (self.sni_stats().get("quic") == "on")
+
+    # ------------------------------------------------- ручная смена пути: обрыв соединений (1.25.0)
+    def path_sig(self, st: dict, out: str) -> str:
+        """Выход в настройках → строка пути: «Напрямую» — с адресом (основной сейчас), чтобы смена основного тоже была
+        сменой пути; балансировка — её выходы и резерв (кого из них выбрала она сама — не смена)."""
+        if srcaddr.is_direct(out):
+            return srcaddr.PFX + (srcaddr.split(out)[1] or srcaddr.main(st) or srcaddr.SYSTEM)
+        return str(out)
+
+    def paths(self, st: dict) -> dict[str, dict]:
+        """Пути клиентов в терминах настроек: {IP: {"rules": [[списки, путь]] — по адресам, "drules": — по доменам,
+        "default": путь}}. Сравнение «до» и «после» сохранения — что поменял человек (note_change)."""
+        dl = self.domain_lists(st)
+        out = {}
+        for c in getattr(self, "clients", None) or []:
+            if not c.get("ip"):
+                continue
+            pol = self.policy_for(st, c["public_key"])
+            rules, drules = [], []
+            for r in pol["rules"]:
+                if r.get("balance"):
+                    sig = f"bal:{','.join(r['balance'])}|{self.path_sig(st, r.get('balance_fb') or 'block')}"
+                else:
+                    sig = self.path_sig(st, r["outbound"])
+                (drules if any(lid in dl for lid in r["lists"]) else rules).append([list(r["lists"]), sig])
+            if pol.get("balanced"):
+                skip = ",".join(sorted((st["routing"].get("balance") or {}).get("skip") or []))
+                default = f"bal:-{skip}|{self.path_sig(st, pol['default'])}"
+            else:
+                default = self.path_sig(st, pol["default"])
+            out[c["ip"]] = {"rules": rules, "drules": drules, "default": default}
+        return out
+
+    def note_change(self, old: dict, new: dict) -> bool:
+        """Сохранили выход или адрес правила, «По умолчанию», клиента (вручную): соединения, у которых путь стал другим,
+        оборвутся после того, как встанут новые правила (_run_drops), — иначе открытые соединения шли бы новым путём с
+        прежней подменой адреса (зависали) или доживали на старом (посредник, решения QUIC). Перенос балансировкой и
+        переход на резерв сюда не попадают: они не сохраняют настроек. True — такие соединения могут быть."""
+        a, b = self.paths(old), self.paths(new)
+        changed = {ip: {"old": a[ip], "new": b[ip]} for ip in a.keys() & b.keys() if a[ip] != b[ip]}
+        if not changed:
+            return False
+        pend = getattr(self, "_drops", None)
+        if pend is None:
+            pend = self._drops = {}
+        for ip, x in changed.items():
+            pend[ip] = {"old": pend.get(ip, x)["old"], "new": x["new"]}
+        self._drop_gen = getattr(self, "_drop_gen", 0) + 1
+        self._drop_sni = {"gen": self._drop_gen, "clients": dict(pend)}
+        self.trigger()
+        return True
+
+    def _run_drops(self, t: system.Target, st: dict) -> None:
+        """После новых правил nftables: удалить записи conntrack соединений клиентов, чей путь сменился (ctflush.py в
+        сети сервера AWG). Соединения посредника правил по доменам закрывает он сам (_drop_sni в его настройках)."""
+        pend = getattr(self, "_drops", None)
+        if not pend:
+            return
+        self._drops = {}
+        lids = {lid for x in pend.values() for p in (x["old"], x["new"]) for lids, _ in p["rules"] for lid in lids}
+        job = {"clients": {ip: {"old": {"rules": x["old"]["rules"], "default": x["old"]["default"]},
+                                "new": {"rules": x["new"]["rules"], "default": x["new"]["default"]}}
+                           for ip, x in pend.items()},
+               "lists": {lid: self._cidrs(lid) for lid in sorted(lids)},
+               "skip": list(nftgen.LOCAL_NETS),
+               "quic": sorted(ip for ip, x in pend.items() if x["old"]["drules"] != x["new"]["drules"])}
+        if config.DRY_RUN:
+            log.info("connections with a new path: %d clients", len(pend))
+            return
+        p = t.ns([sys.executable, CTFLUSH], input=json.dumps(job), check=False, timeout=60)
+        log.info("connections with a new path: %s", (p.stdout or p.stderr or "").strip()[:200])
 
     # -------------------------------------------------------- ip rule/route
     def _sync_rules(self, t: system.Target, add_only: bool = False) -> None:

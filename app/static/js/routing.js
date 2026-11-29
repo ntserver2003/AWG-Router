@@ -153,7 +153,8 @@ function ruleWindow(rule0, { title, okLabel, ok, del = null, at = 0, pick = null
     <label class="field"><span>${esc(t("rw.name"))}</span><input type="text" id="rw-name" maxlength="80" value="${esc(r.comment || "")}" placeholder="${esc(t("re.comment_ph"))}"></label>
     <div class="field"><span>${esc(t("rw.lists"))}</span><div id="rw-lists"></div></div>
     <div id="rw-dns"></div>
-    <label class="field"><span>${esc(t("rw.exit"))}</span><select id="rw-out"><option value="balance" ${r.balance && r.balance.length ? "selected" : ""}>${esc(t("bal.option"))}</option>${outOptions(r.balance && r.balance.length ? "" : r.outbound)}</select></label>
+    <label class="field"><span>${esc(t("rw.exit"))}</span><select id="rw-out"><option value="balance" ${r.balance && r.balance.length ? "selected" : ""}>${esc(t("bal.option"))}</option>${outOptions(r.balance && r.balance.length ? "" : r.outbound)}</select>
+      <span class="hint" id="rw-out-bind">${bindHintHtml(r.balance && r.balance.length ? "" : r.outbound)}</span></label>
     <div class="panel panel-pad bal-box rw-bal" id="rw-bal" ${r.balance && r.balance.length ? "" : "hidden"}>
       <p class="small muted" style="margin-top:0">${esc(t("rbal.hint"))}</p>
       <div class="field"><span>${esc(t("bal.exits"))}</span>${S.upstreams.length ? `<div class="check-cols">${S.upstreams.map((u) => {
@@ -221,13 +222,16 @@ function ruleWindow(rule0, { title, okLabel, ok, del = null, at = 0, pick = null
       delete r.balance; delete r.balance_fb;
     }
   };
-  $("#rw-out", m).onchange = (e) => { $("#rw-bal", m).hidden = e.target.value !== "balance"; };
+  $("#rw-out", m).onchange = (e) => {
+    $("#rw-bal", m).hidden = e.target.value !== "balance";
+    $("#rw-out-bind", m).innerHTML = bindHintHtml(e.target.value);     // с какого адреса подключается этот выход
+  };
 
   const drawDns = (dom) => {
     const box = $("#rw-dns", m);
     if (!dom) { delete r.dns; box.innerHTML = ""; return; }
     if (box.firstElementChild) return;               // уже есть — не стирать ввод
-    box.innerHTML = `<label class="field"><span>${esc(t("re.dns"))}</span><input type="text" id="rw-dns-in" data-field="rule_dns_${at}" dir="ltr" value="${esc((r.dns || []).join(", "))}" placeholder="${esc(t("re.dns_ph"))}" inputmode="decimal" autocomplete="off" spellcheck="false">
+    box.innerHTML = `<label class="field"><span>${esc(t("re.dns"))}</span><input type="text" id="rw-dns-in" data-field="rule_dns_${at}" dir="ltr" value="${esc((r.dns || []).join(", "))}" placeholder="${esc(t("re.dns_ph"))}" autocomplete="off" spellcheck="false">
       <span class="hint">${esc(t(S.settings.panel_dns ? "re.dns_hint" : "re.dns_off"))}</span></label>`;
     // свой DNS — списком, как его вернёт сервер
     $("#rw-dns-in", m).oninput = (e) => {
@@ -350,7 +354,7 @@ function ruleWindow(rule0, { title, okLabel, ok, del = null, at = 0, pick = null
   };
   if (del) {
     $("#rw-del", m).onclick = async () => {
-      if (!confirm(t("rw.delete_confirm"))) return;
+      if (!await ask(t("rw.delete_confirm"), { from: $("#rw-del", m), ok: t("btn.delete"), danger: true })) return;
       try { await del.fn(); closeModal2(); } catch (err) { toast(err.message, true); }
     };
   }
@@ -363,9 +367,9 @@ function withRule(rules, i, r) {
 }
 /** «DNS на сервере» для своего DNS страны. Выключен, а клиенты уже есть — спросить: в выданных конфигах прежний
     DNS, им нужно заново отсканировать QR. false — человек отказался (ничего не применяем). */
-function panelDnsAsk(rules) {
+async function panelDnsAsk(rules, from) {
   if (S.settings.panel_dns || (rules && !(rules._cc && rules.some((x) => x.dns && x.dns.length)))) return true;
-  return !S.clients.length || confirm(t("cp.dns_confirm"));
+  return !S.clients.length || ask(t("cp.dns_confirm"), { from, warn: true });
 }
 async function panelDnsOn(rules) {
   if (S.settings.panel_dns || (rules && !(rules._cc && rules.some((x) => x.dns && x.dns.length)))) return;
@@ -388,8 +392,9 @@ function routingDirty() {
 }
 /** правила сохранить сейчас: всё остальное — как сохранено (черновик строки сохранения не трогаем) */
 async function saveRules(rules) {
-  await api("PUT", "routing", { ...routingNow(), rules });
+  const r = await api("PUT", "routing", { ...routingNow(), rules });
   toast(t("toast.rules_saved"));
+  reconnectToast(r);
   await refresh();
   return true;
 }
@@ -443,6 +448,7 @@ function viewRouting() {
       <button type="button" class="btn sm primary" id="ls-hours-save" hidden>${esc(t("btn.save"))}</button></div>
   </section>
   ${clientRulesHtml()}
+  ${serverAddrsHtml()}
   <section class="section">
     <div class="section-head"><div><h2>${esc(t("tr.title"))}</h2><p class="muted small">${esc(t("tr.subtitle"))}</p></div></div>
     <div class="panel panel-pad">
@@ -489,6 +495,7 @@ bind.routing = () => {
   drawRoutingRules();
   fillRuleTraffic();
   bindClientRules();
+  bindServerAddrs();
   upd();
   bindListHours();
   if (scrollToLists) { scrollToLists = false; $("#g-rules").scrollIntoView(); }
@@ -513,8 +520,8 @@ bind.routing = () => {
   $("#g-reset").onclick = () => { routingDraft = null; render(); };
   $("#g-save").onclick = async () => {
     try {
-      await api("PUT", "routing", { ...draft, rules: S.routing.rules });
-      routingDraft = null; toast(t("toast.rules_saved")); await refresh();
+      const r = await api("PUT", "routing", { ...draft, rules: S.routing.rules });
+      routingDraft = null; toast(t("toast.rules_saved")); reconnectToast(r); await refresh();
     } catch (e) { toast(e.message, true); markField(e, $("#main")); }
   };
   $("#trace-form").onsubmit = async (e) => {

@@ -34,6 +34,10 @@ CLIENT_SPEED_PAUSE = 10  # с: замер не удался (сервер пер
 _speed_lock = threading.Lock()
 
 
+AWG_EACH_SECS = 2.0      # с: общий `awg show all dump` завис — каждый туннель AWG спрашивается отдельно, все сразу, столько
+AWG_ALL_RETRY = 60       # с: после зависшего общего ответа (или туннеля) проходы спрашивают туннели по одному столько секунд
+
+
 class TunnelsMixin:
     """Туннели выходов: запуск, остановка, живость, трафик и квоты (часть Engine)."""
     # ------------------------------------------------------------ скорость клиентов
@@ -112,8 +116,9 @@ class TunnelsMixin:
             self._stop_up(uid)
 
     def _start_up(self, t: system.Target, uid: str, u: dict, pc: awgconf.UpstreamConf,
-                  conf_hash: str) -> None:
+                  conf_hash: str, mark: int = 0) -> None:
         r = UpRT(u["num"], conf_hash, t.key)
+        r.mark = mark               # «Подключаться с адреса» (1.25.0): метка внешних пакетов туннеля, 0 — адрес системы
         ifn = r.iface
         t.ns(["ip", "link", "del", ifn], check=False)
         if pc.kind == "socks5":
@@ -140,6 +145,7 @@ class TunnelsMixin:
                     raise system.SysError(e.msg) from None
             self._v6_route(t, ip)
             setconf = awgconf.setconf_for(pc, ip)
+        setconf = awgconf.with_fwmark(setconf, mark)
         r.engine = self.exit_engine()
         kernel_err = None       # awg setconf на модуле не прошёл: ошибка модуля или самого конфига
         if r.engine == "kernel":
@@ -151,6 +157,10 @@ class TunnelsMixin:
                     t.ns(["ip", "link", "add", ifn, "type", "amneziawg"])
             except Exception as e:  # noqa: BLE001
                 t.ns(["ip", "link", "del", ifn], check=False)
+                if not config.DRY_RUN and not t.is_up():
+                    # сеть сервера пропала посреди прохода (контейнер перезапустили): это не отказ модуля, и выходы
+                    # не переводятся на amneziawg-go — следующий проход запустит их в новой сети (П17)
+                    raise system.SysError(msg_of(e)) from None
                 self._kernel_failed(ifn, msg_of(e))
                 r.engine = "go"
             else:
@@ -335,7 +345,7 @@ class TunnelsMixin:
         path = os.path.join(RUN_DIR, f"{r.iface}.yml")      # в нём пароль прокси — только для root
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
-            f.write(socks.hev_config(r.iface, r.num, ip, pc.socks))
+            f.write(socks.hev_config(r.iface, r.num, ip, pc.socks, mark=getattr(r, "mark", 0)))
         logp = os.path.join(LOG_DIR, f"{r.iface}.log")
         with open(logp, "w") as logf:
             r.proc = subprocess.Popen(["nsenter", "-t", str(t.pid), "-n", "--", socks.HEV, path],
@@ -403,7 +413,13 @@ class TunnelsMixin:
             except awgconf.ConfigError as e:
                 self.health[uid] = {"state": "error", "error": e.msg}
                 continue
-            h = _sha((pc.setconf if pc.kind == "awg" else pc.raw) + str(pc.mtu))
+            try:
+                mark = self.exit_mark(st, u)
+            except system.SysError as e:
+                self.health[uid] = {"state": "error", "error": e.msg}
+                continue
+            # с другого адреса — другой туннель: метка внешних пакетов задаётся при запуске
+            h = _sha((pc.setconf if pc.kind == "awg" else pc.raw) + str(pc.mtu) + (f"|{mark:#x}" if mark else ""))
             sig = f"{h}|{t.key}"
             f = self._up_fail.get(uid)
             if f and f["sig"] != sig:
@@ -435,7 +451,7 @@ class TunnelsMixin:
                     self._waiting.add(uid)
                     continue                            # интерфейса сервера ещё нет: см. engine_pending
                 try:
-                    self._start_up(t, uid, u, pc, h)
+                    self._start_up(t, uid, u, pc, h, mark)
                 except Exception as e:  # noqa: BLE001
                     self._stop_up(uid)
                     self._failed_up(uid, sig, msg_of(e), u)
@@ -468,8 +484,19 @@ class TunnelsMixin:
         awg_on, socks_on = len(kinds - {"socks5"}) > 0, "socks5" in kinds
         dumps = links = None
         if awg_on:
-            p = t.ns(["awg", "show", "all", "dump"], check=False, timeout=10)
-            dumps = system.parse_all_dump(p.stdout) if p.stdout else None
+            if time.time() < getattr(self, "_awg_each_until", 0):
+                dumps = self._dump_each(t, st)      # общий ответ недавно завис: не ждать его 10 с каждый проход
+            else:
+                try:
+                    p = t.ns(["awg", "show", "all", "dump"], check=False, timeout=10)
+                    dumps = system.parse_all_dump(p.stdout) if p.stdout else None
+                except subprocess.TimeoutExpired:
+                    # завис amneziawg-go какого-то выхода (или сервера): каждый проход падал бы здесь, резерв не
+                    # включался бы никогда (П27). Общий ответ не говорит, какой туннель завис, — спросить каждый
+                    # отдельно: иначе клиенты здоровых выходов уходили на резерв, с «Напрямую» — мимо выхода (З1)
+                    log.warning("awg show all: no answer in 10 s (a hung amneziawg-go?)")
+                    self._awg_each_until = time.time() + AWG_ALL_RETRY
+                    dumps = self._dump_each(t, st)
         if socks_on:
             p = t.ns(["ip", "-j", "-s", "link", "show"], check=False, timeout=10)
             try:
@@ -477,6 +504,55 @@ class TunnelsMixin:
             except (ValueError, AttributeError):
                 links = None
         return dumps, links
+
+    def _dump_each(self, t: system.Target, st: dict) -> dict[str, dict]:
+        """Рукопожатия каждого запущенного туннеля AWG своим `awg show <iface> dump` — все сразу, в своих потоках, с
+        общим сроком AWG_EACH_SECS: проход не растягивается на число зависших. Ответивший туннель — по своему ответу,
+        зависший — без пиров (нет рукопожатия: «stale», его клиенты на резерве). Хоть один завис — проходы ещё
+        AWG_ALL_RETRY спрашивают по одному, а не общим ответом (З1)."""
+        ifaces = []
+        for u in st["upstreams"]:
+            r = self.rt.get(u["id"])
+            if r is None or not u.get("enabled", True):
+                continue
+            try:
+                if self.parsed(u).kind == "socks5":
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+            ifaces.append(r.iface)
+        out: dict[str, dict] = {}
+        # прошлый вопрос к туннелю ещё не кончился (awg не убить: модуль ядра в сбое, процесс в состоянии D) — нового потока
+        # не начинать, туннель считается зависшим: иначе каждый проход оставлял бы поток и два канала навсегда
+        busy = self.__dict__.setdefault("_awg_asking", {})
+
+        def ask(iface: str) -> None:
+            try:
+                p = t.ns(["awg", "show", iface, "dump"], check=False, timeout=AWG_EACH_SECS)
+                out[iface] = system._parse_dump(p.stdout or "") if p.returncode == 0 else {}
+            except subprocess.TimeoutExpired:
+                pass                            # завис: в out нет — ниже {}
+            except Exception as e:  # noqa: BLE001
+                log.info("awg show %s: %s", iface, e)
+                out[iface] = {}
+        threads = []
+        for i in ifaces:
+            if busy.get(i) is not None and busy[i].is_alive():
+                continue
+            busy[i] = threading.Thread(target=ask, args=(i,), name=f"awg-show-{i}", daemon=True)
+            busy[i].start()
+            threads.append(busy[i])
+        end = time.monotonic() + AWG_EACH_SECS + 1
+        for th in threads:
+            th.join(max(0.0, end - time.monotonic()))
+        hung = sorted(i for i in ifaces if i not in out)
+        if hung:
+            self._awg_each_until = time.time() + AWG_ALL_RETRY
+            if hung != getattr(self, "_awg_hung", []):
+                log.warning("awg show: no answer from %s in %s s (a hung amneziawg-go?)", ", ".join(hung),
+                            AWG_EACH_SECS)
+        self._awg_hung = hung
+        return {i: dict(out.get(i) or {}) for i in ifaces}
 
     def _update_health(self, t: system.Target, st: dict) -> None:
         now = time.time()
@@ -509,9 +585,12 @@ class TunnelsMixin:
                 self._fake.handshakes[r.iface] = now - (900 if r.num == 2 else 20)
             peers = (dumps or {}).get(r.iface)
             if peers is None:                   # нет в общем ответе — спросить сам туннель, как раньше
-                p = t.ns(["awg", "show", r.iface, "dump"], check=False, timeout=10)
-                peers = system._parse_dump(p.stdout) if p.returncode == 0 else {}
-            peer = next(iter(peers.values()), None)
+                try:
+                    p = t.ns(["awg", "show", r.iface, "dump"], check=False, timeout=10)
+                    peers = system._parse_dump(p.stdout) if p.returncode == 0 else {}
+                except subprocess.TimeoutExpired:
+                    peers = {}
+            peer = next(iter((peers or {}).values()), None)
             try:
                 limit = self.parsed(u).rekey_after + 70
             except Exception:  # noqa: BLE001
@@ -613,7 +692,8 @@ class TunnelsMixin:
                                     "error": None if r.num != 2 else Msg("socks.timeout")}
         res = self._socks_res.get(uid)
         if (not res or now - res["at"] >= socks.CHECK_EVERY) and uid not in self._socks_busy:
-            conf = self.parsed(u).socks
+            # с того же адреса, с которого к прокси подключается hev (1.25.0)
+            conf = {**self.parsed(u).socks, **({"mark": r.mark} if getattr(r, "mark", 0) else {})}
             self._socks_busy.add(uid)
 
             ip = r.socks_ip if not config.DRY_RUN else None

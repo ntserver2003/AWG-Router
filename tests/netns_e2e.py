@@ -25,17 +25,94 @@ from app import config, nftgen, web  # noqa: E402
 NS = ["cli", "amz", "inet", "up1"]
 TARGETS = {"foreign": "8.8.8.8", "russian": "77.88.55.242", "metadata": "169.254.169.254"}
 SERVER = r"""
+import socket,sys,threading
+def tcp(port):
+    s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("0.0.0.0",port)); s.listen(16)
+    while True:
+        c,a=s.accept(); c.sendall((sys.argv[1]+" from "+a[0]).encode()); c.close()
+def udp(addr):
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind((addr,443))
+    while True:
+        d,a=s.recvfrom(512); s.sendto((sys.argv[1]+" from "+a[0]).encode(),a)
+threading.Thread(target=tcp,args=(443,),daemon=True).start()
+for addr in sys.argv[2:]:
+    threading.Thread(target=udp,args=(addr,),daemon=True).start()
+tcp(80)
+"""
+# DNS (UDP и TCP 53): отвечает своим именем и адресом спросившего — видно, кто ответил (П5 полной проверки 1.25.0)
+# UDP — на самом адресе сайта: сокет на 0.0.0.0 ответил бы с адреса интерфейса (172.20.0.1), и ответ не нашёл бы
+# своего соединения в conntrack сервера
+DNS_SERVER = r"""
+import socket,sys,threading
+def udp(addr):
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind((addr,53))
+    while True:
+        d,a=s.recvfrom(512); s.sendto((sys.argv[1]+" from "+a[0]).encode(),a)
+def tcp(addr):
+    s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((addr,53)); s.listen(16)
+    while True:
+        c,a=s.accept(); c.sendall((sys.argv[1]+" from "+a[0]).encode()); c.close()
+for addr in sys.argv[2].split(","):
+    threading.Thread(target=udp,args=(addr,),daemon=True).start()
+    threading.Thread(target=tcp,args=(addr,),daemon=True).start()
+threading.Event().wait()
+"""
+DNS_CLIENT = r"""
 import socket,sys
-s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("0.0.0.0",80)); s.listen(16)
+kind, dst = sys.argv[1], sys.argv[2]
+try:
+    if kind == "udp":
+        s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(2); s.bind(("10.8.1.2",0))
+        s.sendto(b"q",(dst,53)); print(s.recv(100).decode())
+    else:
+        s=socket.socket(); s.settimeout(2); s.bind(("10.8.1.2",0)); s.connect((dst,53)); print(s.recv(100).decode())
+except OSError as e: print("FAIL", type(e).__name__)
+"""
+# П31 полной проверки 1.25.0: DoH и запасной DNS «в интернете» (inet). DoH — 8.8.8.8 (имя dns.google, свой сертификат),
+# на имена из argv[3] отвечает через 7 с; запасной — обычный DNS 77.88.55.242 на том же порту. Печатает порт, в файл
+# argv[4] пишет, сколько рукопожатий TLS прошло (видно, что «замерзание» — после рукопожатия, а не на нём).
+DOH_SERVER = r"""
+import os,sys,time
+sys.path.insert(0, os.getcwd())
+from tests.test_doh_http import H2Server, PlainServer
+s = H2Server(sys.argv[1], sys.argv[2], "8.8.8.8")
+s.slow = {n: 7.0 for n in sys.argv[3].split(",") if n}
+PlainServer("77.88.55.242", s.port, "203.0.113.77")
+print(s.port, flush=True)
 while True:
-    c,a=s.accept(); c.sendall((sys.argv[1]+" from "+a[0]).encode()); c.close()
+    with open(sys.argv[4] + ".tmp", "w") as f:
+        f.write(str(s.conns))
+    os.replace(sys.argv[4] + ".tmp", sys.argv[4])
+    time.sleep(0.1)
+"""
+# запросы к dnsproxy.py в amz по очереди: кто ответил (shared — DoH, fb — запасной, SF — SERVFAIL) и за сколько
+DNS_ASK = r"""
+import json,os,socket,struct,sys,time
+out = []
+for name in sys.argv[2].split(","):
+    q = struct.pack("!6H", 7, 0x0100, 1, 0, 0, 0) + b"".join(bytes([len(x)]) + x.encode() for x in name.split(".")) \
+        + b"\0\0\1\0\1"
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(25); s.bind(("10.8.1.1", 0))
+    t0 = time.monotonic(); s.sendto(q, ("10.8.1.1", int(sys.argv[1])))
+    try:
+        r = s.recv(4096)
+        who = "SF" if r[3] & 0xF == 2 else "shared" if socket.inet_aton("203.0.113.9") in r else \
+            "fb" if socket.inet_aton("203.0.113.77") in r else "rc%d" % (r[3] & 0xF)
+    except OSError:
+        who = "TIMEOUT"
+    out.append([who, round(time.monotonic() - t0, 3)])
+print(json.dumps(out))
 """
 CLIENT = r"""
 import socket,sys
-s=socket.socket(); s.settimeout(2)
+port = int(sys.argv[3]) if len(sys.argv) > 3 else 80
+udp = len(sys.argv) > 4
+s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM); s.settimeout(2)
 if len(sys.argv) > 2: s.bind((sys.argv[2], 0))
 try:
-    s.connect((sys.argv[1],80)); print(s.recv(100).decode())
+    s.connect((sys.argv[1],port))
+    if udp: s.send(b"q")
+    print(s.recv(100).decode())
 except OSError as e: print("FAIL", type(e).__name__, e.errno)
 """
 
@@ -106,8 +183,12 @@ def setup():
                "  oifname \"eth0\" ip saddr 10.8.1.0/24 masquerade\n }\n}\n")
     procs = []
     for ns, name in (("inet", "DIRECT"), ("up1", "UP1")):
+        # UDP 443 — на самих адресах сайтов (как DNS ниже): ответ с адреса интерфейса conntrack сервера не узнал бы
         procs.append(subprocess.Popen(["nsenter", f"--net=/var/run/netns/{ns}", "--",
-                                       sys.executable, "-c", SERVER, name]))
+                                       sys.executable, "-c", SERVER, name, *TARGETS.values()]))
+    for ns, name, addr in (("inet", "DNS-INET", "8.8.8.8"), ("up1", "DNS-UP1", "8.8.8.8"), ("amz", "DNS-PANEL", "10.8.1.1")):
+        procs.append(subprocess.Popen(["nsenter", f"--net=/var/run/netns/{ns}", "--",
+                                       sys.executable, "-c", DNS_SERVER, name, addr]))
     time.sleep(0.5)
     return procs
 
@@ -119,13 +200,13 @@ def nft(ns, text):
     assert p.returncode == 0, p.stderr
 
 
-def panel_apply(global_policy, clients, upstream_alive=True, labels=False, balance=frozenset()):
+def panel_apply(global_policy, clients, upstream_alive=True, labels=False, balance=frozenset(), dns_to=None, **kw):
     """То, что делает engine.reconcile() внутри контейнера Amnezia. labels — учёт трафика по правилам (1.24.0)."""
     for k in ("all", "default", "awgr1"):
         sysctl("amz", f"net.ipv4.conf.{k}.rp_filter", 2)
     ups = [{"num": 1, "snat": "10.8.1.3", "mtu": 1280}] if upstream_alive else []
     nft("amz", nftgen.generate("awg0", {"ru": ["77.88.0.0/18", "5.3.0.0/16"]}, ups,
-                               global_policy, clients, balance, labels=labels))
+                               global_policy, clients, None, balance, labels=labels, dns_to=dns_to, **kw))
     with NetNS("amz") as ip:
         table = config.TABLE_BASE + 1
         if not ip.get_rules(priority=config.RULE_PRIO_BASE + 1):
@@ -159,15 +240,57 @@ def check(label, ok):
     return ok
 
 
-def probe(target, src="10.8.1.2"):
-    return sh("cli", sys.executable, "-c", CLIENT, TARGETS[target], src, timeout=10).stdout.strip()
+def probe(target, src="10.8.1.2", port=80, udp=False):
+    return sh("cli", sys.executable, "-c", CLIENT, TARGETS[target], src, str(port), *(["udp"] if udp else []),
+              timeout=10).stdout.strip()
 
 
-def expect(label, target, want, src="10.8.1.2"):
-    got = probe(target, src)
+def expect_dns(label, kind, dst, want):
+    got = sh("cli", sys.executable, "-c", DNS_CLIENT, kind, dst, timeout=10).stdout.strip()
+    ok = got.startswith(want)
+    print(f"{'OK ' if ok else 'BAD'} {label:58} {kind} {dst} → {got}")
+    return ok
+
+
+def expect(label, target, want, src="10.8.1.2", port=80, udp=False):
+    got = probe(target, src, port, udp)
     ok = got.startswith(want)
     print(f"{'OK ' if ok else 'BAD'} {label:58} {target:8} → {got}")
     return ok
+
+
+def web_without_handler():
+    """З2 проверки З: посредника нет, потому что нет панели (правила до туннелей, «до панели», остановка панели). У
+    клиента с правилом по доменам через выход («По умолчанию» — напрямую) TCP 80/443 и QUIC — отказ сразу, в основной
+    интерфейс не уходит ни пакета; остальной его трафик и клиент без правил по доменам — как раньше. Код до З2: сайт
+    из правила ответил бы напрямую (DIRECT)."""
+    res = []
+    nft("amz", "table ip z2 {\n chain p {\n  type filter hook postrouting priority 0; policy accept;\n"
+               '  oifname "eth0" ip saddr 10.8.1.2 tcp dport { 80, 443 } counter\n'
+               '  oifname "eth0" ip saddr 10.8.1.2 udp dport 443 counter\n }\n}\n')
+    dg = {"rules": [], "default": "direct", "domain": [(["yt"], 1)]}
+    for dom in (False, True):
+        how = " (фильтр по DNS)" if dom else ""
+        panel_apply(dg, {"10.8.1.3": {"rules": [], "default": "direct"}}, sni_wait=True, dom_filter=dom)
+        res += [expect(f"без посредника{how}: TCP 80 клиента с правилом по доменам — отказ", "foreign", "FAIL OSError 113"),
+                expect(f"без посредника{how}: TCP 443 — отказ", "foreign", "FAIL OSError 113", port=443),
+                expect(f"без посредника{how}: QUIC (UDP 443) — не отвечает", "foreign", "FAIL", port=443, udp=True),
+                expect_dns(f"без посредника{how}: остальное (DNS) — как раньше, напрямую", "udp", "8.8.8.8",
+                           "DNS-INET from 172.20.0.2"),
+                expect(f"без посредника{how}: клиент без правил по доменам — TCP 80 напрямую", "foreign", "DIRECT",
+                       src="10.8.1.3"),
+                expect(f"без посредника{how}: клиент без правил по доменам — TCP 443 напрямую", "foreign", "DIRECT",
+                       src="10.8.1.3", port=443)]
+    p = sh("amz", "nft", "-j", "list", "table", "ip", "z2")
+    pk = [r["counter"]["packets"] for x in json.loads(p.stdout or "{}").get("nftables", [])
+          for r in (x.get("rule", {}).get("expr") or []) if "counter" in r]
+    res.append(check(f"без посредника: в основной интерфейс от клиента с правилом по доменам — 0 пакетов ({pk})",
+                     pk == [0, 0]))
+    assert sh("amz", "nft", "delete", "table", "ip", "z2").returncode == 0
+    # прежнее поведение — посредник упал при работающей панели (sni_wait нет): правила по доменам не действуют
+    panel_apply(dg, {})
+    res.append(expect("посредник упал при работающей панели: как раньше — по «По умолчанию»", "foreign", "DIRECT"))
+    return res
 
 
 def panel_dual_stack():
@@ -199,7 +322,115 @@ def panel_dual_stack():
         srv.server_close()
 
 
+def dns_fallback():
+    """П31 полной проверки 1.25.0: запасной DNS «Напрямую» на настоящих сокетах и сроках, блокировки — правилами nftables
+    «в интернете» (inet): dnsproxy.py в amz, DoH 8.8.8.8 и запасной 77.88.55.242 в inet. Одно медленное имя — следующие
+    имена у DoH (не у запасного); настоящая блокировка (SYN, RST после ClientHello, ClientHello, «замерзание» после
+    рукопожатия) — первое имя у запасного за один срок ответа, следующие сразу. P31_DNSPROXY — dnsproxy.py другого кода
+    (сравнить до и после); печатает время каждого имени."""
+    from tests.test_doh_http import cert
+    d = tempfile.mkdtemp()
+    crt, key = cert(d, "dns.google")
+    conns = os.path.join(d, "conns")
+    srv = subprocess.Popen(["nsenter", "--net=/var/run/netns/inet", "--", sys.executable, "-c", DOH_SERVER, crt, key,
+                            "slow.example.", conns], stdout=subprocess.PIPE, text=True)
+    port = int(srv.stdout.readline())
+
+    def handshakes():
+        time.sleep(0.3)
+        with open(conns) as f:
+            return int(f.read() or 0)
+    proxy_py = os.environ.get("P31_DNSPROXY") or os.path.join(os.path.dirname(__file__), "..", "app", "dnsproxy.py")
+    results = []
+
+    def start():
+        conf = os.path.join(d, "dns.json")
+        with open(conf, "w") as f:
+            json.dump({"listen": "10.8.1.1", "port": 5300, "clients": "10.8.1.0/24", "upstreams": ["8.8.8.8"],
+                       "encrypt": "doh", "direct_fallback": ["77.88.55.242"], "default": {"mark": 0, "tcp": False},
+                       "routes": {}, "ca_file": crt, "upstream_port": port}, f)
+        p = subprocess.Popen(["nsenter", "--net=/var/run/netns/amz", "--", sys.executable, "-I", proxy_py, conf],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        for _ in range(50):
+            if sh("amz", sys.executable, "-c", "import socket; socket.create_connection(('10.8.1.1', 5300), 0.3)"
+                  ).returncode == 0:
+                break
+            time.sleep(0.1)
+        return p
+
+    def ask(*names):
+        return json.loads(sh("amz", sys.executable, "-c", DNS_ASK, "5300", ",".join(names), timeout=180).stdout)
+
+    def block(text):
+        sh("inet", "nft", "delete", "table", "ip", "p31")
+        if text:
+            nft("inet", "table ip p31 {\n chain c_in {\n  type filter hook input priority 0;\n  " + text + "\n }\n}\n")
+
+    def show(label, got):
+        print(f"    {label:44} " + ", ".join(f"{w} {t:.2f} с" for w, t in got))
+
+    # ложная тревога: DoH в порядке, одно имя он разбирает 7 с
+    block("")
+    p = start()
+    try:
+        got = ask("a.example") + ask("slow.example")
+        time.sleep(0.5)                                     # проверка пути контрольным запросом — доли секунды
+        got += ask("n1.example", "n2.example", "n3.example")
+    finally:
+        p.terminate()
+        p.wait(10)
+    show("медленное имя: a, slow, затем три имени", got)
+    results += [check("П31: одно медленное имя — само у запасного", got[1][0] == "fb"),
+                check("П31: следующие имена — у DoH, а не у запасного", [w for w, _ in got[2:]] == ["shared"] * 3)]
+
+    # настоящая блокировка в пути
+    for label, rule in (("SYN отбрасывается", "tcp flags & (syn|ack) == syn drop"),
+                        ("RST после ClientHello", "ip length > 120 reject with tcp reset"),
+                        ("ClientHello отбрасывается", "ip length > 120 drop"),
+                        # Отбрасываются пакеты dnsproxy.py, в которых начинается запись TLS с данными (тип 0x17): в TLS 1.3
+                        # это всё после рукопожатия — начало HTTP/2, запросы, контрольный «. NS». ClientHello (0x16),
+                        # ChangeCipherSpec с Finished (0x14 в начале пакета) и пустые подтверждения TCP проходят, поэтому
+                        # рукопожатие доходит. Прежний порог «байты рукопожатия + 200» зависел от числа подтверждений TCP и
+                        # пропускал короткий «. NS» на новом соединении: проверка проходила, и следующее имя отвечал DoH
+                        # (красный 4 раза из 40 на машинах GitHub, проверка Ж4)
+                        ("замерзание после рукопожатия", "@ih,0,8 0x17 drop")):
+        block(f"ip daddr 8.8.8.8 tcp dport {port} {rule}")
+        p = start()
+        was = handshakes()
+        try:
+            got = ask(("x" * 50 + ".") * 4 + "first.example", "n1.example", "n2.example", "n3.example")
+        finally:
+            p.terminate()
+            p.wait(10)
+        hs_done = handshakes() - was
+        show(label, got)
+        print(f"    {'':44} рукопожатий TLS у DoH: {hs_done}")
+        if label.startswith("замерзание"):
+            results += [check("П31, замерзание: рукопожатие проходит, ответа нет", hs_done >= 1)]
+        elif label.startswith(("SYN", "ClientHello")):
+            results += [check(f"П31, {label}: рукопожатие не проходит", hs_done == 0)]
+        results += [check(f"П31, {label}: первое имя — у запасного за один срок ответа",
+                          got[0][0] == "fb" and got[0][1] < 11),
+                    check(f"П31, {label}: следующие — сразу у запасного",
+                          all(w == "fb" and t < 0.5 for w, t in got[1:]))]
+    block("")
+    srv.kill()
+    srv.wait()
+    return results
+
+
 def main():
+    if sys.argv[1:] == ["dns"]:                             # только П31 (сравнить код до и после: P31_DNSPROXY)
+        procs = setup()
+        try:
+            results = dns_fallback()
+        finally:
+            for p in procs:
+                p.kill()
+            for n in NS:
+                netns.remove(n)
+        print(f"\n{sum(results)}/{len(results)} проверок пройдено")
+        sys.exit(0 if all(results) else 1)
     results = panel_dual_stack()
     procs = setup()
     try:
@@ -262,6 +493,23 @@ def main():
         assert sh("amz", "nft", "delete", "table", "ip", "ts").returncode == 0
         panel_apply({"rules": [], "default": 1}, {})
         results += [expect("без правил: RU тоже через выход", "russian", "UP1")]
+        # «DNS на сервере» (П5): любой запрос DNS клиента — к DNS на сервере, и через выход, и напрямую, UDP и TCP
+        results += [expect_dns("без DNS на сервере: DNS клиента — как его трафик (через выход)", "udp", "8.8.8.8",
+                               "DNS-UP1")]
+        for default, how in ((1, "через выход"), ("direct", "напрямую")):
+            panel_apply({"rules": [(["ru"], "direct")], "default": default}, {}, dns_to="10.8.1.1")
+            for kind in ("udp", "tcp"):
+                results += [expect_dns(f"DNS на сервере, {how}: второй DNS 8.8.8.8 отвечает панель ({kind})", kind,
+                                       "8.8.8.8", "DNS-PANEL from 10.8.1.2"),
+                            expect_dns(f"DNS на сервере, {how}: адрес самого DNS — без перенаправления ({kind})",
+                                       kind, "10.8.1.1", "DNS-PANEL from 10.8.1.2")]
+            results += [expect_dns(f"DNS на сервере, {how}: частная сеть — тоже панель", "udp", "192.168.77.1",
+                                   "DNS-PANEL from 10.8.1.2")]
+        panel_apply({"rules": [(["ru"], "direct")], "default": "direct"}, {})
+        results += [expect_dns("DNS на сервере выключен: напрямую, как раньше", "udp", "8.8.8.8",
+                               "DNS-INET from 172.20.0.2")]
+        results += web_without_handler()
+        results += dns_fallback()
         # туннель исчез (упал amneziawg-go): маршрут по таблице → unreachable, утечки нет
         panel_apply(g, {})
         with NetNS("amz") as ip:

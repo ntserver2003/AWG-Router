@@ -8,7 +8,7 @@
   --surface-2: #f6f8fa;
   --ink: #1c2430;
   --ink-2: #3a4655;
-  --muted: #687482;
+  --muted: #5f6b78;
   --rule: #dbe1e7;
   --rule-strong: #c4ccd5;
   --focus: #2f6feb;
@@ -17,7 +17,7 @@
   --direct: #8a94a3;
   --block: #d93636;
   --ok: #12925f;
-  --warn: #b7791f;
+  --warn: #975a16;
   --bad: #d93636;
   --l1: #2f6feb; --l2: #0e9f6e; --l3: #d9480f; --l4: #7c3aed;
   --l5: #c99700; --l6: #0891b2; --l7: #db2777; --l8: #4d7c0f;
@@ -32,7 +32,7 @@
 /* тёмная тема: data-theme ставит theme.js (выбор кнопкой в шапке или тема системы) */
 :root[data-theme="dark"] {
   --bg: #12171d; --surface: #1a2129; --surface-2: #212a34; --ink: #e4e9ef; --ink-2: #c3ccd6;
-  --muted: #8d99a6; --rule: #2a3440; --rule-strong: #3a4654; --primary: #4f8cff;
+  --muted: #8d99a6; --rule: #2a3440; --rule-strong: #3a4654; --primary: #4f8cff; --primary-ink: #0b1220;
   --direct: #7d8896; --block: #f05252; --ok: #34c38f; --warn: #e3a33b; --bad: #f05252;
   --l1: #5b8fff; --l2: #2fbf8a; --l3: #f0743e; --l4: #a07bff; --l5: #e7bb2a; --l6: #2ab3d1;
   --l7: #f0629e; --l8: #86b83a;
@@ -345,6 +345,8 @@ select.rule-pos { appearance: none; -webkit-appearance: none; width: 100%; min-h
   font-weight: 600; font-size: .9rem; color: var(--muted); cursor: pointer; font-variant-numeric: tabular-nums; }
 select.rule-pos:hover, select.rule-pos:focus { color: var(--ink); border-color: var(--muted) !important; }
 .rule-ctl { display: flex; align-items: center; gap: 2px; padding-top: 4px; }
+/* элемент сетки растёт по самому длинному пункту «+ Добавить список» и выталкивал окно правила за край телефона (П40) */
+#rw-lists { min-width: 0; }
 .add-list { width: auto !important; max-width: 100%; min-height: 30px !important; padding-block: 3px !important; padding-inline: 8px 28px !important; font-size: .86rem; border-style: dashed !important; }
 .default-row { display: grid; grid-template-columns: 32px minmax(0, 1fr) minmax(170px, 230px) auto; gap: 10px; align-items: center; padding: 12px; border-radius: 9px; border: 1px dashed var(--rule-strong); }
 /* строка правила (1.23.0): номер, что ловит правило и выход (нажатие — окно правила), включение и место */
@@ -397,6 +399,19 @@ select.rule-pos:hover, select.rule-pos:focus { color: var(--ink); border-color: 
 @keyframes savebar-flash { 50% { box-shadow: 0 0 0 4px var(--primary), 0 8px 24px rgba(0,0,0,.2); } }
 @media (prefers-reduced-motion: reduce) { .savebar.flash { animation: none; } }
 .savebar .btn:not(.primary) { background: transparent; color: var(--bg); border-color: color-mix(in srgb, var(--bg) 40%, transparent); }
+.savebar .btn.danger-solid, .ask-in .btn.danger-solid { background: var(--bad); color: #fff; border-color: var(--bad); }
+/* вопросы панели вместо окон браузера (1.25.0): полоса сверху и низ окна; оранжевое — что изменится */
+/* полоса вопроса — вне main (опрос перерисовывает main), с его же шириной и отступами */
+.askbar { max-width: 1148px; margin: 22px auto -8px; }
+@media (max-width: 1180px) { .askbar { margin-inline: 16px; } }
+.ask-box { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; width: 100%; }
+.ask-in { flex: 1 1 100%; display: flex; justify-content: space-between; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
+.ask-text { min-width: 0; flex: 1 1 260px; }
+.ask-text > div + div { margin-top: 4px; }
+.ask-in .actions, .ask-box .actions { display: flex; gap: 8px; margin-inline-start: auto; }
+.ask-warn, .savebar .warn-line { color: var(--warn-on-ink, #f0b44c); }
+.ask-in .ask-warn { color: var(--warn); }
+:root[data-theme="dark"] { --warn-on-ink: #9a5b00; }
 
 /* ---------- trace ---------- */
 .trace-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 10px; align-items: end; }
@@ -452,6 +467,8 @@ dialog::backdrop { background: rgba(18, 23, 29, .45); }
 
 /* ---------- toasts ---------- */
 #toasts { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); display: grid; gap: 8px; z-index: 100; width: min(440px, calc(100vw - 32px)); }
+/* в окне кнопки «Сохранить»/«Отмена» внизу — сообщения сверху, чтобы их не закрывать (П39) */
+dialog #toasts { top: 12px; bottom: auto; }
 .toast { background: var(--ink); color: var(--bg); padding: 10px 14px; border-radius: 9px; font-size: .9rem; box-shadow: 0 8px 24px rgba(0,0,0,.25); }
 .toast.bad { background: var(--bad); color: #fff; }
 
@@ -543,3 +560,34 @@ label.btn { cursor: pointer; }
 .share-steps { margin: 0 0 16px; padding-inline-start: 22px; display: grid; gap: 4px; }
 bdi.mono { white-space: nowrap; }
 .warn-text { color: var(--warn); }
+
+/* Адреса сервера (1.25.0): карточки на «Маршрутизации», строки состояния на «Сервере», окна адресов */
+.ok-text { color: color-mix(in srgb, var(--ok) 78%, var(--ink)); }
+.bad-text { color: color-mix(in srgb, var(--bad) 85%, var(--ink)); }
+.addr-grp { font-weight: 600; letter-spacing: .06em; text-transform: uppercase; margin: 14px 2px 8px; }
+:root:lang(fa) .addr-grp, :root:lang(zh) .addr-grp { letter-spacing: 0; }
+.addr-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+.addr-card { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 12px 12px 12px 14px; margin: 0;
+  font: inherit; color: inherit; text-align: start; cursor: pointer; }
+.addr-card:hover { border-color: var(--rule-strong); }
+.addr-card.down { border-color: color-mix(in srgb, var(--bad) 45%, var(--rule)); }
+.addr-card .chev { flex: none; color: var(--muted); }
+[dir="rtl"] .addr-card .chev { transform: scaleX(-1); }
+.addr-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; overflow-wrap: anywhere; }
+.addr-main b.mono, .addr-head b.mono { font-size: 1rem; font-weight: 500; }
+.addr-main .dot, .addr-head .dot { margin-inline-end: 6px; vertical-align: 1px; }
+.pill { display: inline-block; font-size: .75rem; color: var(--ink-2); background: var(--surface-2); border: 1px solid var(--rule);
+  border-radius: 999px; padding: 0 8px; margin-inline-start: 6px; white-space: nowrap; vertical-align: 1px; }
+.addr-head { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+.addr-head b.mono { font-size: 1.25rem; }
+.addr-row { align-items: flex-start; padding: 8px 2px; margin: 0; border-bottom: 1px solid var(--rule); min-height: 44px; box-sizing: border-box; }
+.addr-row:last-child { border-bottom: 0; }
+.addr-row input { width: 18px; height: 18px; flex: none; }
+.addr-row > span { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.addr-now { display: block; }
+.addr-sts { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.addr-st { font-weight: 400; line-height: 1.4; overflow-wrap: anywhere; }
+.addr-st.ok { color: color-mix(in srgb, var(--ok) 78%, var(--ink)); }
+.addr-st.bad { color: color-mix(in srgb, var(--bad) 85%, var(--ink)); }
+@media (max-width: 560px) { .addr-cards { grid-template-columns: minmax(0, 1fr); } }
+.hint:empty { display: none; }      /* подсказка, которой пока нечего сказать («… подключается с адреса»), — без места */

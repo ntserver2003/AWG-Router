@@ -13,7 +13,7 @@ import re
 import secrets
 import time
 
-from . import awgserver, config, cps, hostnet, system
+from . import awgserver, config, cps, dnsaddr, dohttp, hostnet, srcaddr, system
 from .awgserver import ServerConf
 from .i18n import Msg, MsgError
 
@@ -51,8 +51,9 @@ def panel_dns_addr(sc: ServerConf) -> str | None:
 
 
 def profile_dns(s: dict, sc: ServerConf, live: str | None = None) -> list[str]:
-    """DNS в конфиге клиента. С DNS панели — сначала адрес сервера в туннеле, вторым — первый сервер
-    из настроек: пока панель перезапускается или обновляется, клиент спросит его (тоже через туннель).
+    """DNS в конфиге клиента. С DNS панели — сначала адрес сервера в туннеле, вторым — первый сервер из настроек:
+    система клиента спрашивает его, когда первый не ответил, а с 1.25.0 (П5) и его запрос сервер перенаправляет на DNS
+    на сервере — мимо выхода имена не уходят. Второй остаётся для «Вернуть всё напрямую» при остановке панели.
     live — адрес, на котором DNS панели уже слушает (с интерфейса); пока его нет — из Address сервера."""
     dns = client_dns(s)
     addr = (live or panel_dns_addr(sc)) if s.get("panel_dns") else None
@@ -84,7 +85,7 @@ def conf_filename(pk: str) -> str:
 
 
 EXTRA_HOSTS_MAX = 16
-_HOSTNAME = re.compile(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}")
+_HOSTNAME = re.compile(r"(?=.{1,253}\Z)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}")
 
 
 # ---- клиентские настройки сервера: одна проверка для формы «Сервер» (update_server) и для резервной копии
@@ -131,6 +132,15 @@ def check_dns_enc(v) -> str:
     if v not in DNS_ENC:
         raise UserError(Msg("srv.bad_dns_enc"))
     return v
+
+
+def check_fallback_dns(v) -> list[str]:
+    """Запасной DNS пути «напрямую» (1.25.0): до двух записей, как у своего DNS правила — IPv4, «https://…», «tls://…»."""
+    try:
+        return dnsaddr.entries(v)
+    except dnsaddr.DnsAddrError as e:
+        raise UserError(Msg("srv.fallback_dns_many", n=dnsaddr.MAX) if e.why == "many"
+                        else Msg("srv.bad_fallback_dns", value=e.value)) from None
 
 
 def check_mtu(v) -> int:
@@ -258,7 +268,7 @@ class ServerManager:
         except Exception as e:  # noqa: BLE001
             log.warning("%s", e)
             live = {}
-        keys = self.e.store.snapshot().get("keys", {})
+        keys = self.e.store.peek(lambda s: set(s.get("keys") or {}))     # только у кого есть конфиг: без копии всего
         out = []
         for p in sc.peers:
             ud = names.get(p.public_key, {})
@@ -476,6 +486,8 @@ class ServerManager:
             "public_host": self.public_host(st),
             "client_host": s.get("client_host") or "",
             "extra_hosts": s.get("extra_hosts") or [],
+            "out_hosts": s.get("out_hosts") or [],          # дополнительные исходящие адреса (1.25.0)
+            "out_main": srcaddr.main(st),                   # основной исходящий: "" — адрес системы
             "addrs": self.host_addrs(sc.port),
             "client_dns": client_dns(s),
             "panel_dns": bool(s.get("panel_dns")),
@@ -483,6 +495,8 @@ class ServerManager:
             "panel_dns_addr": self._dns_live() or panel_dns_addr(sc),
             "panel_dns_state": self.e.dns_view(),
             "panel_dns_enc": dns_encrypt(s),
+            "fallback_dns_on": bool(s.get("fallback_dns_on")),     # запасной DNS для «Напрямую» (1.25.0)
+            "fallback_dns": s.get("fallback_dns") or [],
             "client_mtu": int(s.get("client_mtu") or DEFAULT_MTU),
             "client_keepalive": s.get("client_keepalive") or "",
             "keepalive_auto": awgserver.default_keepalive(params),
@@ -531,6 +545,21 @@ class ServerManager:
                 settings_patch["public_host"] = None if not h or h.lower() == config.PUBLIC_HOST.lower() else h
             if "extra_hosts" in body:
                 settings_patch["extra_hosts"] = parse_extra_hosts(body["extra_hosts"])
+            cur = self.e.store.snapshot()
+            if "out_hosts" in body:               # дополнительные исходящие адреса (1.25.0): только IPv4
+                try:
+                    settings_patch["out_hosts"] = srcaddr.parse_out_hosts(body["out_hosts"])
+                except srcaddr.AddrError as e:
+                    raise UserError(e.msg) from None
+            if "out_main" in body:                # основной исходящий: "" — адрес системы
+                m = str(body["out_main"] or "").strip()
+                if m and m not in settings_patch.get("out_hosts", srcaddr.out_hosts(cur)):
+                    raise UserError(Msg("srv.bad_out_main"))
+                settings_patch["out_main"] = m
+            elif "out_hosts" in body and srcaddr.main(cur) and srcaddr.main(cur) not in settings_patch["out_hosts"]:
+                raise UserError(Msg("srv.out_main_removed", addr=srcaddr.main(cur)))   # основной — сначала другой
+            if "out_hosts" in body or "extra_hosts" in body or body.get("address"):
+                self._not_clients_net(sc, body, settings_patch, cur)
             if "client_host" in body:
                 ch = str(body["client_host"] or "").strip().strip("[]")
                 extra = settings_patch.get("extra_hosts", self.e.store.snapshot()["settings"].get("extra_hosts") or [])
@@ -547,10 +576,36 @@ class ServerManager:
                     settings_patch[k] = check_flag(body[k])
             if "panel_dns_enc" in body:
                 settings_patch["panel_dns_enc"] = check_dns_enc(body["panel_dns_enc"])
+            if "fallback_dns" in body:
+                settings_patch["fallback_dns"] = check_fallback_dns(body["fallback_dns"])
+            if "fallback_dns_on" in body:
+                settings_patch["fallback_dns_on"] = check_flag(body["fallback_dns_on"])
+            if "fallback_dns" in body or "fallback_dns_on" in body:
+                fb = settings_patch.get("fallback_dns", cur["settings"].get("fallback_dns") or [])
+                if settings_patch.get("fallback_dns_on", cur["settings"].get("fallback_dns_on")) and not fb:
+                    raise UserError(Msg("srv.fallback_dns_empty"))
+                if any(map(dnsaddr.is_h3, fb)) and not dohttp.h3_supported():
+                    raise UserError(Msg("err.h3_unsupported"))      # OpenSSL панели без QUIC (А1)
+                me = self._dns_live() or panel_dns_addr(sc)
+                if me and any(dnsaddr.host(e) == me for e in fb):
+                    raise UserError(Msg("srv.fallback_dns_self", value=me))     # спрашивал бы сам себя
+                # новые имена (уже вписанные не проверяются: сохранение «Сервера» не ждёт поиска) — в сети панели:
+                # запасной работает только на пути «напрямую»
+                names = [n for n in dnsaddr.names(fb) if n not in dnsaddr.names(cur["settings"].get("fallback_dns"))]
+                got = self.e.dns_lookup(names) if names else {}
+                for n in names:
+                    if n not in got:
+                        raise UserError(Msg("err.dns_name", name=n))
             if "client_mtu" in body:
                 settings_patch["client_mtu"] = check_mtu(body["client_mtu"])
             if "client_keepalive" in body:
                 settings_patch["client_keepalive"] = check_keepalive(body["client_keepalive"])
+            # браузер 1.25.0 сначала спрашивает (confirm: false), потом сохраняет (confirm: true); прежний — сохраняет
+            # сразу. Спрашивает после проверки полей: ошибка в DNS — у поля, а не после «Да»
+            if body.get("confirm") is False and ("out_hosts" in body or "out_main" in body or "extra_hosts" in body):
+                ask = self._addr_changes(cur, settings_patch)
+                if ask:
+                    return {"confirm": ask}
             # серверный конфиг
             if "params" in body:
                 if body["params"] is not None and not isinstance(body["params"], dict):
@@ -612,10 +667,20 @@ class ServerManager:
                         st["settings"].pop("public_host", None)
                     if not st["settings"].get("extra_hosts"):
                         st["settings"].pop("extra_hosts", None)
+                    for k in ("out_hosts", "out_main", "fallback_dns", "fallback_dns_on"):
+                        if not st["settings"].get(k):
+                            st["settings"].pop(k, None)
                     # адрес, которого больше нет среди выбора, у клиента снимается: он снова «как у всех»
                     keep = set(self.host_choices(st))
                     st["chost"] = {k: v for k, v in (st.get("chost") or {}).items() if v in keep}
+                    # убранный исходящий адрес: где он стоял — основной; новый основной — «просто Напрямую» (переезд)
+                    srcaddr.normalize(st)
+                old_st = self.e.store.snapshot()
                 self.e.store.mutate(apply)
+                # переезд на другой основной адрес или убранный адрес — ручная смена пути: обрыв таких соединений
+                reconnect = getattr(self.e, "note_change", lambda a, b: False)(old_st, self.e.store.snapshot())
+            else:
+                reconnect = False
             host_changed = self.client_host(self.e.store.snapshot()) != host_before
             dns_changed = profile_dns(self.e.store.snapshot()["settings"], sc, self._dns_live()) != dns_before
             changed_conf = sc.render() != (t.read_file(t.conf_path) or "")
@@ -627,7 +692,54 @@ class ServerManager:
                              Msg("ev.server_restarted" if restart else "ev.server_updated"))
             return {"restarted": restart and changed_conf,
                     "server_side_changed": awgserver.server_side_changed(old, sc.params()),
-                    "host_changed": host_changed, "dns_changed": dns_changed}
+                    "host_changed": host_changed, "dns_changed": dns_changed, **({"reconnect": True} if reconnect else {})}
+
+    @staticmethod
+    def _not_clients_net(sc, body: dict, patch: dict, cur: dict) -> None:
+        """Дополнительный исходящий или входящий IP из сети клиентов (или адрес самого сервера в ней) — ошибка у поля:
+        панель добавила бы его в систему, и клиент с этим адресом остался бы без интернета (проверка 1.25.0, А5)."""
+        nets = [sc.network.network] if getattr(sc, "network", None) else []
+        if body.get("address"):
+            try:
+                nets.append(ipaddress.ip_interface(str(body["address"])).network)
+            except ValueError:
+                pass                              # неверную подсеть разберёт её собственная проверка ниже
+        s = cur.get("settings") or {}
+        for key, ips in (("srv.out_in_clients", patch.get("out_hosts", srcaddr.out_hosts(cur))),
+                         ("srv.in_in_clients", patch.get("extra_hosts", s.get("extra_hosts") or []))):
+            for a in ips:
+                ip = srcaddr.ipv4(a) if isinstance(a, str) else None
+                n = next((n for n in nets if ip and n.version == 4 and ipaddress.IPv4Address(ip) in n), None)
+                if n is not None:
+                    raise UserError(Msg(key, value=a, net=str(n)))
+
+    def _addr_changes(self, st: dict, patch: dict) -> dict | None:
+        """Что изменится от новых адресов, — до сохранения (окно «Да / Нет» в браузере): убранный исходящий адрес — где
+        он стоял (перейдёт на основной), смена основного — что на нём (переедет на новый), убранный входящий — у каких
+        клиентов он в конфиге (им нужен новый конфиг). None — спрашивать не о чем."""
+        out = {}
+        old = set(srcaddr.out_hosts(st))
+        if "out_hosts" in patch:
+            gone = [a for a in srcaddr.out_hosts(st) if a not in patch["out_hosts"]]
+            where = [m for a in gone for m in srcaddr.refs(st, a) if a != srcaddr.main(st)]
+            if where:
+                out["removed"] = where
+        if "out_main" in patch and patch["out_main"] != srcaddr.main(st) and \
+                (not patch["out_main"] or patch["out_main"] in patch.get("out_hosts", old)):
+            moved = srcaddr.refs(st, srcaddr.main(st) or srcaddr.SYSTEM)
+            if moved:
+                out["moved"] = moved
+                sys_v4 = getattr(self.e, "system_v4", lambda: None)() or srcaddr.SYSTEM
+                out["from"] = srcaddr.main(st) or sys_v4
+                out["to"] = patch["out_main"] or sys_v4
+        if "extra_hosts" in patch:
+            kept = set(self.host_choices({**st, "settings": {**st["settings"], **patch}}))
+            names = {pk: (st["clients"].get(pk) or {}).get("name") or pk[:8] for pk in st.get("chost") or {}}
+            lost = [Msg("ref.client", client=names[pk]) for pk, h in (st.get("chost") or {}).items() if h not in kept]
+            if lost:
+                out["clients"] = lost
+        return {k: (v[:8] if isinstance(v, list) else v) for k, v in out.items()} | \
+            {f"{k}_n": len(v) for k, v in out.items() if isinstance(v, list)} if out else None
 
     def upgrade_masking(self, t: system.Target) -> None:
         """Один раз на сервер: старый I1 AmneziaVPN → новый DNS-ответ icloud.com."""

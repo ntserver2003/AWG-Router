@@ -70,7 +70,7 @@ function viewServer() {
     <section class="section">
       <div class="section-head"><div><h2>${esc(t("srv.create_title"))}</h2><p class="muted small">${esc(t("srv.create_sub"))}</p></div></div>
       <div class="panel panel-pad" style="max-width:560px">
-        <label class="field"><span>${esc(t("srv.port"))}</span><input type="number" id="i-port" min="1" max="65535" value="${20000 + Math.floor(Math.random() * 40000)}" style="max-width:160px"><span class="hint">${esc(t("srv.port_hint"))}</span></label>
+        <label class="field"><span>${esc(t("srv.port"))}</span><input type="number" id="i-port" min="1" max="65535" value="${20000 + Math.floor(Math.random() * 40000)}" style="max-width:160px"></label>
         <label class="field"><span>${esc(t("srv.subnet"))}</span><input type="text" id="i-subnet" dir="ltr" value="10.8.1.0/24" style="max-width:200px"></label>
         <button class="btn primary" id="i-create">${esc(t("srv.create_btn"))}</button>
       </div>
@@ -94,7 +94,7 @@ function viewServer() {
     return `<label class="field param ${meta.type === "text" || meta.type === "key" ? "param-wide" : ""}"><span><span class="pname" title="${esc(k)}">${esc(k)}</span>${side}</span>${input}${hint}${size}</label>`;
   };
   return `
-  <div class="savebar" id="s-bar" ${srvDirty() ? "" : "hidden"}><span id="s-bar-text">${esc(t("srv.save_hint"))}</span>
+  <div class="savebar" id="s-bar" ${srvDirty() ? "" : "hidden"}><div class="ask-text"><span id="s-bar-text">${esc(t("srv.save_hint"))}</span><div id="s-bar-warn" class="warn-line"></div></div>
     <span class="actions"><button class="btn sm" id="s-reset">${esc(t("btn.discard"))}</button><button class="btn sm primary" id="s-save">${esc(t("btn.save"))}</button></span></div>
   <div class="grid2 pair">
     <section class="section">
@@ -105,12 +105,10 @@ function viewServer() {
           <div><span>${esc(t("sy.iface"))}</span><b>${esc(SRV.iface)}</b></div>
           <div><span>${esc(t("srv.version"))}</span><b>${esc(SRV.version ? "AWG " + SRV.version : "WireGuard")}</b></div>
         </div>
-        <label class="field"><span>${esc(t("srv.public_host"))}</span><input type="text" data-field="public_host" id="s-host" dir="ltr" value="${esc(SRV.public_host)}" placeholder="203.0.113.10"><span class="hint">${esc(t("srv.public_host_hint"))}</span></label>
-        <label class="field"><span>${esc(t("srv.extra_hosts"))}</span><input type="text" data-field="extra_hosts" id="s-extra" dir="ltr" placeholder="203.0.113.20, vpn2.example.com" value="${esc((SRV.extra_hosts || []).join(", "))}"><span class="hint">${esc(t("srv.extra_hosts_hint"))}</span></label>
-        <label class="field"><span>${esc(t("srv.client_host"))}</span><select data-field="client_host" id="s-ch">${clientHostOptions()}</select><span class="hint" id="s-ch-hint">${clientHostHint(SRV.client_host)}</span></label>
+        ${srvAddrFields()}
         <div class="row2">
-          <label class="field"><span>${esc(t("srv.port"))}</span><input type="number" data-field="port" id="s-port" min="1" max="65535" value="${SRV.port}"><span class="hint">${esc(t("srv.port_hint"))}</span></label>
-          <label class="field"><span>${esc(t("srv.subnet"))}</span><input type="text" data-field="address" id="s-addr" dir="ltr" value="${esc(SRV.address)}" ${SRV.subnet_locked ? "disabled" : ""}><span class="hint">${esc(t(SRV.subnet_lock === "container" ? "srv.subnet_container_hint" : SRV.subnet_locked ? "srv.subnet_locked_hint" : "srv.subnet_hint"))}</span></label>
+          <label class="field"><span>${esc(t("srv.port"))}</span><input type="number" data-field="port" id="s-port" min="1" max="65535" value="${SRV.port}">${needConfigs("w-port")}</label>
+          <label class="field"><span>${esc(t("srv.subnet"))}</span><input type="text" data-field="address" id="s-addr" dir="ltr" value="${esc(SRV.address)}" ${SRV.subnet_locked ? "disabled" : ""}><span class="hint">${esc(t(SRV.subnet_lock === "container" ? "srv.subnet_container_hint" : SRV.subnet_locked ? "srv.subnet_locked_hint" : "srv.subnet_hint"))}</span>${needConfigs("w-addr")}</label>
         </div>
         <div class="row2">
           <label class="field"><span>MTU</span><input type="number" data-field="client_mtu" id="s-mtu" min="1100" max="1500" value="${SRV.client_mtu}"><span class="hint">${esc(t("srv.mtu_hint"))}</span></label>
@@ -121,19 +119,21 @@ function viewServer() {
     <section class="section">
       <div class="section-head"><h2>${esc(t("srv.clients_title"))}</h2></div>
       <div class="panel panel-pad">
-        <label class="field"><span>${esc(t("srv.dns_servers"))}</span><input type="text" data-field="client_dns" id="s-dns" dir="ltr" value="${esc((SRV.client_dns || []).join(", "))}"><span class="hint">${esc(t("srv.dns_hint"))}</span></label>
+        <label class="field"><span>${esc(t("srv.dns_servers"))}</span><input type="text" data-field="client_dns" id="s-dns" dir="ltr" value="${esc((SRV.client_dns || []).join(", "))}"><span class="hint">${esc(t("srv.dns_hint"))}</span>${needConfigs("w-dns")}</label>
         <div class="field">
           <label class="check"><input type="checkbox" id="s-pdns" ${SRV.panel_dns ? "checked" : ""}><span>${esc(t("srv.panel_dns"))}</span></label>
           <span class="hint">${esc(t("srv.panel_dns_hint", { addr: SRV.panel_dns_addr || "—" }))}</span>
+          ${needConfigs("w-pdns")}
           ${panelDnsStatus()}
         </div>
+        <label class="field"><span>${esc(t("srv.pdns_enc"))}</span><select data-field="panel_dns_enc" id="s-pdns-enc">${["doh", "dot", "plain"].map((m) =>
+          `<option value="${m}" ${(SRV.panel_dns_enc || "doh") === m ? "selected" : ""}>${esc(t("srv.pdns_enc_" + m))}</option>`).join("")}</select><span class="hint">${esc(t("srv.pdns_enc_hint"))}</span></label>
+        ${fallbackDnsField()}
         <div class="field">
           <label class="check"><input type="checkbox" id="s-domf" ${SRV.dom_filter ? "checked" : ""}><span>${esc(t("srv.dom_filter"))}</span></label>
           <span class="hint">${esc(t("srv.dom_filter_hint"))}</span>
           ${SRV.dom_filter && !SRV.panel_dns ? `<div class="small warn-text">${esc(t("srv.dom_filter_needs_dns"))}</div>` : ""}
         </div>
-        <label class="field"><span>${esc(t("srv.pdns_enc"))}</span><select data-field="panel_dns_enc" id="s-pdns-enc">${["doh", "dot", "plain"].map((m) =>
-          `<option value="${m}" ${(SRV.panel_dns_enc || "doh") === m ? "selected" : ""}>${esc(t("srv.pdns_enc_" + m))}</option>`).join("")}</select><span class="hint">${esc(t("srv.pdns_enc_hint"))}</span></label>
         <div class="field">
           <details class="small"><summary>${esc(t("srv.panel_dns_more"))}</summary>${["srv.panel_dns_why", "srv.panel_dns_cascade", "srv.panel_dns_best"].map((k) => `<p class="small">${esc(t(k))}</p>`).join("")}</details>
         </div>
@@ -142,7 +142,7 @@ function viewServer() {
   </div>
   <section class="section">
     <div class="section-head">
-      <div><h2>${esc(t("srv.obf_title"))}</h2><p class="muted small">${esc(t("srv.obf_sub"))}</p></div>
+      <div><h2>${esc(t("srv.obf_title"))}</h2><p class="muted small">${esc(t("srv.obf_sub"))}</p>${needConfigs("w-params")}</div>
       <button class="btn" id="s-gen">${esc(t("srv.generate"))}</button>
     </div>
     <div class="panel panel-pad">
@@ -240,11 +240,11 @@ function engineChooser(E, m) {
 
 let engChoosing = false;   // выбор движка отправлен и ещё идёт (сервер перезапускается): drawEngine ждёт
 
-async function engChoose(v) {
+async function engChoose(v, from) {
   const E = S.awg_engine || {};
   if (v === E.server) return;
   if (srvKeepTyped()) return;
-  if (!confirm(t(v === "go" ? "eng.to_go_confirm" : "eng.to_kernel_confirm"))) return;
+  if (!await ask(t(v === "go" ? "eng.to_go_confirm" : "eng.to_kernel_confirm"), { from, ok: t("btn.continue") })) return;
   $$("[data-eng-choose]").forEach((x) => x.disabled = true);
   engChoosing = true;
   try {
@@ -271,7 +271,7 @@ function drawEngine() {
   bindEngine(fresh);
 }
 function bindEngine(root) {
-  $$("[data-eng-choose]", root).forEach((b) => b.onclick = () => engChoose(b.dataset.engChoose));
+  $$("[data-eng-choose]", root).forEach((b) => b.onclick = () => engChoose(b.dataset.engChoose, b));
   $$("[data-eng]", root).forEach((b) => b.onclick = () => engAction(b.dataset.eng, b));
   const ec = $("#eng-copy", root);
   if (ec) ec.onclick = () => copyText(KERNEL_CMD);
@@ -315,13 +315,13 @@ async function engAction(act, b) {
     return;
   }
   if (act === "restart") {
-    if (!confirm(t("srv.restart_confirm"))) return;
+    if (!await ask(t("srv.restart_confirm"), { from: b, ok: t("srv.restart") })) return;
     try { await api("POST", "server/restart", {}); toast(t("srv.restarting")); } catch (e) { toast(e.message, true); }
     refresh();
     return;
   }
   if (act === "install") {
-    if (!confirm(t("eng.inst_confirm"))) return;
+    if (!await ask(t("eng.inst_confirm"), { from: b })) return;
     if (b) b.disabled = true;
     try {
       await api("POST", "engine/install", {});
@@ -347,7 +347,7 @@ function engWatch() {
     if (!engWatching) return;
     engWatching = false;
     if (engJob.state === "done") {
-      if (confirm(t("eng.inst_restart"))) {
+      if (await ask(t("eng.inst_restart"), { ok: t("srv.restart") })) {
         try { await api("POST", "server/restart", {}); toast(t("srv.restarting")); } catch (e) { toast(e.message, true); }
         refresh();
       }
@@ -380,24 +380,54 @@ function sigTemplate(d) {
       <option value="" ${cur ? "" : "selected"} disabled>${esc(t("cps.custom"))}</option></select>
     <span class="hint">${esc(t("srv.cps_template_hint"))}</span></label>`;
 }
-/* Адрес сервера в конфигах клиентов: внешний адрес или найденный IPv4/IPv6 */
-function clientHostOptions() {
-  const A = SRV.addrs || {}, cur = SRV.client_host || "";
-  const opts = [["", t("srv.ch_main", { v: SRV.public_host || "—" })]];
-  if (A.v4 && A.v4 !== SRV.public_host) opts.push([A.v4, "IPv4 · " + A.v4]);
-  (A.v6 || []).forEach((ip) => { if (ip !== SRV.public_host) opts.push([ip, "IPv6 · " + ip]); });
-  (SRV.extra_hosts || []).forEach((h) => { if (h !== SRV.public_host && !opts.some(([v]) => v === h)) opts.push([h, t("srv.ch_extra", { v: h })]); });
-  if (cur && !opts.some(([v]) => v === cur)) opts.push([cur, (cur.includes(":") ? "IPv6 · " : "IPv4 · ") + cur]);
-  return opts.map(([v, label]) => `<option value="${esc(v)}" ${v === cur ? "selected" : ""}>${esc(label)}</option>`).join("");
-}
+/* подсказка под «Входящим адресом сервера» (выбор — inOptions в addrs.js) */
 function clientHostHint(val) {
   const A = SRV.addrs || {}, v6 = A.v6 || [];
   const host = val || SRV.public_host || "";
-  const out = [esc(t("srv.client_host_hint"))];
+  const out = [esc(t("srv.in_host_hint"))];
   if (val && val.includes(":") && !v6.includes(val)) out.push(`<span class="warn-text">${esc(t("srv.client_host_gone"))}</span>`);
   if (host.includes(":") && !A.v6_listen) out.push(`<span class="warn-text">${esc(t("srv.v6_not_listening", { port: SRV.port }))}</span>`);
   if (!v6.length) out.push(esc(t("srv.no_v6")));
   return out.join(" ");
+}
+/** Оранжевая строка у поля, когда его изменение требует новых конфигов (владелец 2026-11-27); видна, пока
+    изменение не сохранено */
+function needConfigs(id) {
+  return `<span class="hint warn-text" id="${id}" hidden>${esc(t("srv.need_configs"))}</span>`;
+}
+let srvAddrAsk = null;   // что сервер сказал о переносе адресов (confirm: false): строки в полосе, «Сохранить» ещё раз — да
+let srvEdits = 0;        // правки полей «Сервера»: ответ сервера на вопрос, пока поля правили, не принимается (А7)
+/** что меняется в несохранённом: серверные параметры маскировки, порт, подсеть */
+function srvChanges() {
+  const changed = Object.keys(SRV.params).filter((k) => (srvDraft[k] || "") !== (SRV.params[k] || ""));
+  const pt = $("#s-port").value.trim(), addr = $("#s-addr");
+  const port = pt === "" || +pt === 0 ? SRV.port : +pt;
+  return { changed, port, serverSide: changed.some((k) => SRV.param_meta[k].side === "server"),
+    portMoved: port !== SRV.port, subnet: !SRV.subnet_locked && !!addr && addr.value.trim() !== SRV.address };
+}
+/** строки в полосе «Сохранить»: что будет при сохранении (раньше — окна браузера перед сохранением) */
+function srvBarWarn() {
+  const c = srvChanges(), out = [];
+  if (c.serverSide || c.portMoved || c.subnet) out.push(t(SRV.kind === "container" && c.serverSide ? "srv.confirm_restart_amnezia" : "srv.confirm_restart"));
+  // клиенты из приложения AmneziaVPN: их ключ только на устройстве, новый конфиг с новым портом панель не выдаст
+  const appMade = c.portMoved ? S.clients.filter((x) => !x.has_config).length : 0;
+  if (appMade) out.push(t("srv.confirm_port_app", { n: appMade }));
+  return out.concat(srvAddrAsk || []);
+}
+/** оранжевые строки у полей: порт, подсеть, входящий адрес, DNS в конфигах, «DNS на сервере», серверные параметры */
+function srvFieldWarns() {
+  const c = srvChanges(), show = (id, on) => { const el = $("#" + id); if (el) el.hidden = !on; };
+  const orig = (sel) => { const el = $(sel); return el && el.dataset.orig !== undefined ? el.dataset.orig : null; };
+  const list = (v) => (v || "").split(/[\s,]+/).filter(Boolean);
+  const pdns = $("#s-pdns").checked, d0 = list(orig("#s-dns")), d1 = list($("#s-dns").value);
+  // с «DNS на сервере» в конфиге — адрес сервера и первый из серверов DNS (users.profile_dns)
+  const dnsMoved = pdns ? d0[0] !== d1[0] : d0.join() !== d1.join();
+  show("w-port", c.portMoved);
+  show("w-addr", c.subnet);
+  show("w-in", orig("#s-in") !== null && $("#s-in").value !== orig("#s-in"));
+  show("w-dns", orig("#s-dns") !== null && dnsMoved);
+  show("w-pdns", pdns !== !!SRV.panel_dns);
+  show("w-params", c.serverSide);
 }
 function srvDirty() {
   if (!SRV || !srvDraft) return false;
@@ -409,7 +439,8 @@ function srvFieldsDirty() {
   const pdns = $("#s-pdns");
   return (pdns && pdns.checked !== !!SRV.panel_dns) ||
     ($("#s-domf") && $("#s-domf").checked !== !!SRV.dom_filter) ||
-    ["#s-host", "#s-ch", "#s-extra", "#s-dns", "#s-pdns-enc", "#s-mtu", "#s-ka", "#s-port", "#s-addr"].some((sel) => {
+    ($("#s-fb") && $("#s-fb").checked !== !!SRV.fallback_dns_on) ||
+    ["#s-in", "#s-extra", "#s-out-main", "#s-out", "#s-dns", "#s-pdns-enc", "#s-fb-in", "#s-mtu", "#s-ka", "#s-port", "#s-addr"].some((sel) => {
       const el = $(sel); return el && el.dataset.orig !== undefined && el.value !== el.dataset.orig;
     });
 }
@@ -458,12 +489,22 @@ bind.server = () => {
     } catch (e) { toast(e.message, true); }
     b.disabled = false;
   };
-  const showBar = () => { $("#s-bar").hidden = !srvDirty(); };
-  ["#s-host", "#s-ch", "#s-extra", "#s-dns", "#s-pdns-enc", "#s-mtu", "#s-ka", "#s-port", "#s-addr"].forEach((sel) => {
+  const showBar = () => {
+    srvAddrAsk = null;                            // поля изменились — сервер спросит о переносах заново
+    srvEdits++;
+    $("#s-bar").hidden = !srvDirty();
+    const txt = $("#s-bar-text");
+    txt.textContent = t("srv.save_hint"); txt.classList.remove("ask-warn");
+    $("#s-bar-warn").innerHTML = srvBarWarn().map((x) => `<div>${esc(x)}</div>`).join("");
+    srvFieldWarns();
+  };
+  ["#s-in", "#s-extra", "#s-out-main", "#s-out", "#s-dns", "#s-pdns-enc", "#s-fb-in", "#s-mtu", "#s-ka", "#s-port", "#s-addr"].forEach((sel) => {
     const el = $(sel); if (!el) return;
     el.dataset.orig = el.value; el.oninput = showBar; el.onchange = showBar;
   });
   ["#s-pdns", "#s-domf"].forEach((sel) => { if ($(sel)) $(sel).onchange = showBar; });
+  const fb = $("#s-fb");
+  if (fb) fb.onchange = () => { $("#s-fb-in").disabled = !fb.checked; if (fb.checked) $("#s-fb-in").focus(); showBar(); };
 
   const syncTpl = () => {
     const sel = $("#s-cps"); if (!sel) return;
@@ -479,11 +520,13 @@ bind.server = () => {
     CPS_KEYS.forEach((k) => { srvDraft[k] = p.values[k] || ""; const el = $(`[data-p="${k}"]`); if (el) el.value = srvDraft[k]; });
     syncTpl(); showBar();
   };
-  const ch = $("#s-ch");
-  if (ch) ch.onchange = () => { $("#s-ch-hint").innerHTML = clientHostHint(ch.value); showBar(); };
+  const ch = $("#s-in");
+  if (ch) ch.onchange = () => { $("#s-in-hint").innerHTML = clientHostHint(ch.value); showBar(); };
+  const om = $("#s-out-main");
+  if (om) om.onchange = () => { $("#s-out-sees").innerHTML = outMainSees(om.value); showBar(); };
   showBar();
   $("#s-restart").onclick = async () => {
-    if (saveFirst() || !confirm(t("srv.restart_confirm"))) return;
+    if (saveFirst() || !await ask(t("srv.restart_confirm"), { from: $("#s-restart") })) return;
     const b = $("#s-restart");
     b.disabled = true;
     try { await api("POST", "server/restart", {}); toast(t("srv.restarting")); }
@@ -492,8 +535,10 @@ bind.server = () => {
   };
   $("#s-gen").onclick = async () => {
     if (srvKeepTyped(false)) return;              // параметры маскировки в черновике сохранятся, поля — нет
-    if (!confirm(t("srv.generate_confirm"))) return;
-    const r = await api("POST", "server/generate", {});
+    if (!await ask(t("srv.generate_confirm"), { from: $("#s-gen") })) return;
+    let r;
+    try { r = await api("POST", "server/generate", {}); }
+    catch (e) { if (!(e instanceof AuthError)) toast(e.message, true); return; }
     srvDraft = { ...srvDraft, ...r.params };
     render();
     toast(t("toast.generated"));
@@ -501,28 +546,39 @@ bind.server = () => {
   $("#s-reset").onclick = () => { srvDraft = null; render(); };
   $("#s-save").onclick = async () => {
     const changed = {};
-    for (const k of Object.keys(SRV.params)) if ((srvDraft[k] || "") !== (SRV.params[k] || "")) changed[k] = srvDraft[k] || "";
-    const serverSide = Object.keys(changed).some((k) => SRV.param_meta[k].side === "server");
-    // пустое поле или 0 — порт не меняется; неверный порт — ошибка у поля сразу, а не после двух предупреждений
-    const portText = $("#s-port").value.trim(), addr = $("#s-addr").value.trim();
-    const port = portText === "" || +portText === 0 ? SRV.port : +portText;
+    for (const k of srvChanges().changed) changed[k] = srvDraft[k] || "";
+    // пустое поле или 0 — порт не меняется; неверный порт — ошибка у поля сразу
+    const addr = $("#s-addr").value.trim(), port = srvChanges().port;
     const portErr = !Number.isInteger(port) || port < 1 || port > 65535 ? t("srv.bad_port")
       : port !== SRV.port && port === 53 ? t("srv.port_dns", { port }) : null;      // 53 — DNS на сервере
     if (portErr) { toast(portErr, true); markField({ field: "port" }, $("#main")); return; }
-    const restart = serverSide || port !== SRV.port || (!SRV.subnet_locked && addr !== SRV.address);
-    if (restart && !confirm(t(SRV.kind === "container" && serverSide ? "srv.confirm_restart_amnezia" : "srv.confirm_restart"))) return;
-    // клиенты из приложения AmneziaVPN: их ключ только на устройстве, новый конфиг с новым портом панель не выдаст
-    const appMade = port !== SRV.port ? S.clients.filter((c) => !c.has_config).length : 0;
-    if (appMade && !confirm(t("srv.confirm_port_app", { n: appMade }))) return;
-    const body = { public_host: $("#s-host").value.trim(), client_host: $("#s-ch").value, extra_hosts: $("#s-extra").value, client_dns: $("#s-dns").value,
-      panel_dns: $("#s-pdns").checked, dom_filter: $("#s-domf").checked, panel_dns_enc: $("#s-pdns-enc").value, client_mtu: +$("#s-mtu").value, client_keepalive: $("#s-ka").value.trim() };
+    // перезапуск сервера и клиенты из приложения AmneziaVPN — уже в полосе (srvBarWarn): «Сохранить» и есть «да».
+    // Адреса (1.25.0): сначала сервер говорит, что переедет и где стоят убранные адреса (confirm: false) — это
+    // встаёт в полосу, и второе «Сохранить» сохраняет
+    const body = { client_host: $("#s-in").value, extra_hosts: $("#s-extra").value,
+      out_main: $("#s-out-main").value, out_hosts: $("#s-out").value, confirm: !!srvAddrAsk, client_dns: $("#s-dns").value,
+      panel_dns: $("#s-pdns").checked, dom_filter: $("#s-domf").checked, panel_dns_enc: $("#s-pdns-enc").value,
+      fallback_dns_on: $("#s-fb").checked, fallback_dns: $("#s-fb-in").value,
+      client_mtu: +$("#s-mtu").value, client_keepalive: $("#s-ka").value.trim() };
     if (Object.keys(changed).length) body.params = changed;
     body.port = port;
     if (!SRV.subnet_locked) body.address = addr;
     $("#s-save").disabled = true;
+    const edits = srvEdits;
     try {
       const r = await api("PUT", "server", body);
+      if (r.confirm) {
+        // поля правили, пока ждали ответа: он о прежних полях — не принимать (иначе второе «Сохранить» сохранило бы
+        // новые адреса без вопроса о них); сохранено ничего не было, «Сохранить» спросит заново
+        if (edits !== srvEdits) { $("#s-save").disabled = false; return; }
+        srvAddrAsk = addrConfirmText(r.confirm).split("\n\n");
+        $("#s-bar-warn").innerHTML = srvBarWarn().map((x) => `<div>${esc(x)}</div>`).join("");
+        flashBar($("#s-bar"));
+        $("#s-save").disabled = false;
+        return;
+      }
       toast(t(r.restarted ? "toast.server_restarted" : "toast.settings_saved"));
+      reconnectToast(r);
       // новый порт или подсеть — тоже новые конфиги у всех клиентов (Endpoint, Address)
       const moved = port !== SRV.port || (!SRV.subnet_locked && addr !== SRV.address);
       if (r.server_side_changed || r.host_changed || r.dns_changed || moved) toast(t("toast.reimport"));
@@ -531,6 +587,18 @@ bind.server = () => {
   };
 };
 
+/** запасной DNS для «Напрямую» (1.25.0): галочка и до двух адресов (IPv4, https://…, tls://…); строка — когда он
+    сейчас отвечает вместо серверов DNS или тоже не отвечает (panel_dns_state.fallback) */
+function fallbackDnsField() {
+  const on = !!SRV.fallback_dns_on, d = SRV.panel_dns ? SRV.panel_dns_state || {} : {};
+  const st = on && d.fallback === "down" ? t("srv.pdns_fb_down") : on && d.fallback === "used" ? t("srv.pdns_fb_used") : "";
+  return `<div class="field">
+          <label class="check"><input type="checkbox" id="s-fb" ${on ? "checked" : ""}><span>${esc(t("srv.pdns_fb"))}</span></label>
+          <input type="text" id="s-fb-in" data-field="fallback_dns" dir="ltr" autocomplete="off" spellcheck="false" value="${esc((SRV.fallback_dns || []).join(", "))}" ${on ? "" : "disabled"}>
+          <span class="hint">${esc(t("srv.pdns_fb_hint"))}</span>
+          ${st ? `<div class="small warn-text">${esc(st)}</div>` : ""}
+        </div>`;
+}
 // состояние DNS панели под переключателем (вкладка «Сервер»)
 function panelDnsStatus() {
   const d = SRV.panel_dns_state;
@@ -540,7 +608,6 @@ function panelDnsStatus() {
   const mode = t("srv.pdns_mode_" + (d.encrypt || "plain"));
   return `<div class="small muted">${esc(t("srv.panel_dns_on", { addr: d.listen }))} · ${esc(mode)}${n ? " · " + esc(n) : ""}</div>`
     + (d.upstream_error ? `<div class="small warn-text">${esc(t("srv.panel_dns_upfail", { error: d.upstream_error }))}</div>` : "")
-    // шифрованный DNS не проходит напрямую из страны сервера (1.22.0): с местным DNS — что спрашивается у него
-    + (d.direct_down ? `<div class="small warn-text">${esc(d.direct_down.fallback.length
-      ? t("srv.pdns_direct_fb", { dns: d.direct_down.fallback.join(", ") }) : t("srv.pdns_direct_down"))}</div>` : "");
+    // серверы DNS не отвечают на пути «Напрямую» (с адреса системы или «Напрямую — адрес»)
+    + (d.direct_down ? `<div class="small warn-text">${esc(t("srv.pdns_direct_down"))}</div>` : "");
 }
