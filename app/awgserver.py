@@ -84,6 +84,10 @@ class Peer:
     comments: list[str] = field(default_factory=list)
 
     @property
+    def installer_name(self) -> str:    # fork: `#_Name = <name>`, the panel's name when clientsTable has none
+        return next((m.group(1).strip() for c in self.comments if (m := re.match(r"#_Name = (.+)$", c))), "")
+
+    @property
     def ip(self) -> str | None:
         for a in re.split(r"[,\s]+", self.allowed_ips):
             try:

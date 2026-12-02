@@ -274,7 +274,7 @@ class ServerManager:
             ud = names.get(p.public_key, {})
             out.append({
                 "public_key": p.public_key, "ip": p.ip, "enabled": p.enabled,
-                "name": ud.get("clientName") or "", "created": ud.get("creationDate") or "",
+                "name": ud.get("clientName") or p.installer_name, "created": ud.get("creationDate") or "",
                 "live": live.get(p.public_key) if p.enabled else None,
                 "has_config": p.public_key in keys,
             })
@@ -381,7 +381,7 @@ class ServerManager:
             self._write(t, sc, rows)
             if switched:        # после записи: о несостоявшемся отключении журнал и Telegram не сообщают
                 self.e.event("info", Msg("ev.user_enabled" if p.enabled else "ev.user_disabled",
-                                         name=self._name(rows, pk)))
+                                         name=self._name(rows, pk, sc)))
 
     def set_enabled_many(self, wanted: dict[str, bool]) -> set[str]:
         """Включить или выключить многих клиентов одной записью файлов сервера и одним awg syncconf (сроки и
@@ -405,7 +405,7 @@ class ServerManager:
                 self._write(t, sc, rows)
             for p in switched:     # после записи: о несостоявшемся отключении журнал и Telegram не сообщают
                 self.e.event("info", Msg("ev.user_enabled" if p.enabled else "ev.user_disabled",
-                                         name=self._name(rows, p.public_key)))
+                                         name=self._name(rows, p.public_key, sc)))
             return done
 
     def delete_client(self, pk: str) -> None:
@@ -414,7 +414,7 @@ class ServerManager:
             sc, rows = self.load(t)
             if not sc.peer(pk):
                 raise UserError(Msg("err.not_found"))
-            name = self._name(rows, pk)
+            name = self._name(rows, pk, sc)
             sc.peers = [p for p in sc.peers if p.public_key != pk]
             rows = [r for r in rows if r["clientId"] != pk]
             self._write(t, sc, rows)
@@ -446,7 +446,7 @@ class ServerManager:
         prof = self.profile(st, sc, pk)
         override = cps.for_client(st.get("cps", {}).get(pk))      # свои I1–I5 клиента
         conf = awgserver.client_conf(sc, prof, p, priv, override)
-        name = self._name(rows, pk) or p.ip
+        name = self._name(rows, pk, sc) or p.ip
         # Название подключения — 8 цифр клиента (conf_label), и в имени файла, и в vpn:// для AmneziaVPN: ни
         # имени клиента, ни адреса сервера (его приложение и так показывает; issue #7). В .conf и QR названия
         # нет вовсе: приложения AmneziaWG берут его из имени файла или спрашивают. name — только для панели.
@@ -455,9 +455,10 @@ class ServerManager:
                 "warn_host": not self.client_host(st, pk)}
 
     @staticmethod
-    def _name(rows: list[dict], pk: str) -> str:
+    def _name(rows: list[dict], pk: str, sc: ServerConf) -> str:
         r = next((r for r in rows if r["clientId"] == pk), None)
-        return ((r or {}).get("userData") or {}).get("clientName") or pk[:8]
+        p = sc.peer(pk)     # fork: the installer's `#_Name` when clientsTable has no name
+        return ((r or {}).get("userData") or {}).get("clientName") or (p and p.installer_name) or pk[:8]
 
     # -------------------------------------------------------------- сервер
     def server_view(self) -> dict:
