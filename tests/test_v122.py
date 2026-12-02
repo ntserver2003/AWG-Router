@@ -663,9 +663,16 @@ case "$1" in
   build) exit 0 ;;
   exec) exit "${UP_RC:-0}" ;;
   image) case "$2" in
-           inspect) echo "${NEW_IMG:-sha256:new}" ;;
+           inspect) case "$*" in
+                      *Architecture*) echo "${IMG_ARCH:-amd64}" ;;
+                      *) echo "${NEW_IMG:-sha256:new}" ;;
+                    esac ;;
            *) exit 0 ;;
          esac ;;
+  info) case "$*" in
+          *Architecture*) echo "${HOST_ARCH:-x86_64}" ;;
+          *DockerRootDir*) echo "${DOCKER_ROOT:-/var/lib/docker}" ;;
+        esac ;;
   inspect) case "$3" in
              *Mounts*) echo "$MOUNT" ;;
              *Image*) echo sha256:old ;;
@@ -676,13 +683,20 @@ exit 0
 """
 
 
+# df: свободное место (МБ) — из FREE_MB, по умолчанию с запасом
+DF = r"""#!/bin/sh
+echo "Filesystem 1048576-blocks Used Available Capacity Mounted on"
+echo "/dev/x 100000 1 ${FREE_MB:-50000} 1% /"
+"""
+
+
 class RefreshOwnServerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp)
         bindir = os.path.join(self.tmp, "bin")
         os.makedirs(bindir)
-        for name, body in (("docker", DOCKER), ("sleep", "#!/bin/sh\nexit 0\n")):
+        for name, body in (("docker", DOCKER), ("sleep", "#!/bin/sh\nexit 0\n"), ("df", DF)):
             with open(os.path.join(bindir, name), "w") as f:
                 f.write(body)
             os.chmod(os.path.join(bindir, name), 0o755)
@@ -708,7 +722,7 @@ class RefreshOwnServerTest(unittest.TestCase):
             AWG_MODE=container; INSTALL_AWG=""; AMN=amnezia-awg2
             step() {{ echo "STEP $1"; }}; ok() {{ echo "OK $1"; }}; warn() {{ echo "WARN $1"; }}
             buildx_ver() {{ :; }}
-            """) + "".join(self.fn(n) for n in ("our_container", "image_ref", "no_ready_image", "pull_image",
+            """) + "".join(self.fn(n) for n in ("our_container", "image_ref", "no_ready_image", "docker_arch", "pull_image",
                                                  "build_image", "last_line", "saved_port", "run_server_container",
                                                  "refresh_own_server")) + "refresh_own_server\n"
         r = subprocess.run(["bash", "-uo", "pipefail", "-c", script], env={**self.env, **env},
@@ -1108,8 +1122,8 @@ class RuleDnsTest(unittest.TestCase):
         self.assertEqual(checks.rule_dns("77.88.8.8, 77.88.8.1"), ["77.88.8.8", "77.88.8.1"])
         self.assertEqual(checks.rule_dns(["223.5.5.5", "223.5.5.5"]), ["223.5.5.5"])
         self.assertEqual(checks.rule_dns(""), [])
-        for bad_v, key in (("2a02:6b8::feed:0ff", "err.rule_dns_v4"), ("1.1.1.1 8.8.8.8 9.9.9.9", "err.rule_dns_many"),
-                           ("yandex", "srv.bad_dns"), ("0.0.0.0", "err.rule_dns_v4")):
+        for bad_v, key in (("2a02:6b8::feed:0ff", "err.rule_dns_bad"), ("1.1.1.1 8.8.8.8 9.9.9.9", "err.rule_dns_many"),
+                           ("yandex", "err.rule_dns_bad"), ("0.0.0.0", "err.rule_dns_bad")):
             with self.assertRaises(Exception) as cm:
                 checks.rule_dns(bad_v)
             self.assertIn(key, str(getattr(cm.exception, "msg", cm.exception)) + repr(cm.exception.__dict__), bad_v)
@@ -1320,10 +1334,10 @@ class ServerCountryTest(unittest.TestCase):
         finally:
             e.stop_ev, e.public_v4, e.public_v4_state, e.public_cc = old
         from app import countries
-        self.assertEqual(countries.local_dns("RU"), ["77.88.8.8", "77.88.8.1"])
-        self.assertEqual(countries.local_dns("de"), [])
-        self.assertIn('countries.local_dns(getattr(self, "public_cc", None)) if enc != "plain" else []',
-                      read("app", "engine", "dns.py"))
+        self.assertEqual(countries.preset("RU")["dns"], ("77.88.8.8", "77.88.8.1"))
+        # запасной DNS по стране сервера сам больше не включается (1.25.0, владелец 2026-11-26): галочка «Запасной DNS
+        # для «Напрямую»» и кнопки «Применить для …»
+        self.assertNotIn("public_cc", read("app", "engine", "dns.py"))
 
 
 class CountryPresetTest(unittest.TestCase):
@@ -1379,12 +1393,12 @@ class CountryPresetTest(unittest.TestCase):
         self.assertIn('{ ru: ["ru", "cn", "ir"], zh: ["cn", "ru", "ir"], fa: ["ir", "ru", "cn"] }', ov)
         self.assertIn('api("POST", "country-preset", { cc, apply: true })', ov)
         rt = read("app", "static", "js", "routing.js")
-        self.assertIn("return !S.clients.length || confirm(t(\"cp.dns_confirm\"));", rt)   # клиенты есть — спросить
+        self.assertIn('return !S.clients.length || ask(t("cp.dns_confirm"), { from, warn: true });', rt)   # клиенты есть — спросить
         self.assertIn('await api("PUT", "server", { panel_dns: true });', rt)
         # 1.23.0 (владелец, 2026-11-20): готовые правила страны — только кнопки «Применить для …» (вопрос про DNS на
         # сервере — до запроса); в окне правила список страны — просто список, правила её доменов он не добавляет
-        self.assertIn("if (!panelDnsAsk(pseudo)) return;", ov)
-        self.assertLess(ov.index("if (!panelDnsAsk(pseudo)) return;"), ov.index('api("POST", "country-preset", { cc, apply: true })'))
+        self.assertIn("if (!await panelDnsAsk(pseudo, b)) return;", ov)
+        self.assertLess(ov.index("if (!await panelDnsAsk(pseudo, b)) return;"), ov.index('api("POST", "country-preset", { cc, apply: true })'))
         self.assertNotIn("countryPick", rt)
         self.assertNotIn("panelDnsAsk", read("app", "static", "js", "clients.js"))
         self.assertNotIn("cascade", read("app", "static", "js", "server.js").replace("srv.panel_dns_cascade", ""))
@@ -1425,28 +1439,30 @@ class DirectFallbackTest(unittest.TestCase):
 
     def test_direct_asks_local_dns(self):
         import socket
+        from app import dnsproxy
         from tests.test_v115 import a_reply
         p = self._proxy(["77.88.8.8"])
         enc, plain = [], []
 
         async def blocked(msg, server, mark, mode):
-            enc.append((server, mark))
+            enc.append((server, mark, dnsproxy.read_name(msg, 12)))  # «.» — контрольный запрос проверки пути (П31)
             raise OSError("reset")
 
         async def udp(msg, server, mark):
             plain.append((server, mark))
             return a_reply(msg, ["203.0.113.7"])
         p._enc, p._udp = blocked, udp
-        out = self.run_q(p, ["google.com", "example.org"])
+        out = self.run_q(p, ["google.com", "example.org"], wait_probe=True)
         self.assertIn(socket.inet_aton("203.0.113.7"), out[0])
-        self.assertEqual(enc, [("1.1.1.1", 0)])                       # второе имя — сразу у местного
+        self.assertEqual(enc, [("1.1.1.1", 0, "google.com."),         # второе имя — сразу у местного
+                               ("1.1.1.1", 0, ".")])                  # а серверы DNS проверены в фоне — тоже молчат
         self.assertEqual(plain, [("77.88.8.8", 0), ("77.88.8.8", 0)])
         self.assertEqual(p.stats["direct_fallback"], 2)
         self.assertGreater(p.direct_fail_at, p.direct_ok_at)
         self.assertTrue(p.direct_down)
         p.direct_retry_at = 0                                         # прошло DIRECT_RETRY — снова шифрованный (в фоне)
         self.run_q(p, ["example.net"], wait_probe=True)
-        self.assertEqual(len(enc), 2)
+        self.assertEqual(len(enc), 3)
         self.assertEqual(plain[-1], ("77.88.8.8", 0))                 # клиенту ответил местный, не дожидаясь пробы
 
     def test_client_never_waits_for_the_retry(self):
@@ -1466,8 +1482,8 @@ class DirectFallbackTest(unittest.TestCase):
         async def udp(msg, server, mark):
             return a_reply(msg, ["203.0.113.7"])
         p._enc, p._udp = enc, udp
-        self.run_q(p, ["a.example"])                                  # первый раз — ждёт и уходит к местному
-        self.assertTrue(p.direct_down)
+        self.run_q(p, ["a.example"], wait_probe=True)                 # первый раз — ждёт и уходит к местному
+        self.assertTrue(p.direct_down)                                # проверка в фоне: серверы правда молчат
         p.direct_retry_at, state["enc_ok"] = 0, True
         t0 = time.monotonic()
         self.run_q(p, ["b.example"], wait_probe=True)
@@ -1520,12 +1536,14 @@ class DirectFallbackTest(unittest.TestCase):
                 raise OSError("reset")
 
             async def udp(msg, server, mark):
-                plain.append(server)
+                plain.append((server, dnsproxy.read_name(msg, 12).rstrip(".")))     # и какое имя: не только куда
                 return None
             p._enc, p._udp = blocked, udp
             out = self.run_q(p, ["www.youtube.com", "example.org"])
             self.assertEqual(out[0][3] & 0xF, dnsproxy.RC_SERVFAIL, rule)
-            self.assertEqual(plain, ["77.88.8.8"], rule)             # только второе имя — оно не из правила
+            # к запасному — только второе имя, оно не из правила (П25 полной проверки 1.25.0: сверялся только список
+            # серверов, и тест проходил, когда к запасному уходило имя правила); «.» — проверка самого запасного (П31)
+            self.assertEqual([x for x in plain if x[1]], [("77.88.8.8", "example.org")], rule)
 
     def test_direct_down_shown_on_the_server_tab(self):
         import json as _json
@@ -1537,8 +1555,8 @@ class DirectFallbackTest(unittest.TestCase):
         e.dns = types.SimpleNamespace(proc=types.SimpleNamespace(pid=4242))
         path = os.path.join(tempfile.mkdtemp(), "dns-stats.json")
         now = time.time()
-        for ok_at, fail_at, fb, want in ((now - 60, now - 5, ["77.88.8.8"], {"fallback": ["77.88.8.8"]}),
-                                         (now - 60, now - 5, [], {"fallback": []}),
+        for ok_at, fail_at, fb, want in ((now - 60, now - 5, ["77.88.8.8"], True),
+                                         (now - 60, now - 5, [], True),
                                          (now - 1, now - 5, ["77.88.8.8"], None),          # снова отвечает
                                          (0, now - 1000, ["77.88.8.8"], None)):            # давно — не тревожим
             with open(path, "w") as f:
@@ -1546,12 +1564,12 @@ class DirectFallbackTest(unittest.TestCase):
                             "fallback": fb}, f)
             with mock.patch.object(edns, "DNS_STATS", path), mock.patch.object(config, "DRY_RUN", False):
                 self.assertEqual(e.dns_view().get("direct_down"), want)
-        # второй круг проверки: переключили на «Без шифрования» — совет «выберите Без шифрования» не показывается
+        # 1.25.0: «Серверы DNS не отвечают напрямую» — и без шифрования (запасной работает при любом)
         with open(path, "w") as f:
             _json.dump({"pid": 4242, "at": now, "direct_ok_at": now - 60, "direct_fail_at": now - 5, "fallback": [],
                         "encrypt": "plain"}, f)
         with mock.patch.object(edns, "DNS_STATS", path), mock.patch.object(config, "DRY_RUN", False):
-            self.assertNotIn("direct_down", e.dns_view())
+            self.assertTrue(e.dns_view().get("direct_down"))
 
     def test_new_servers_forget_the_old_failure(self):
         """Другие серверы DNS или шифрование (SIGHUP): прежнее «шифрованный не отвечает» к ним не относится."""
@@ -1583,12 +1601,13 @@ class DirectFallbackTest(unittest.TestCase):
         out = self.run_q(p, ["google.com"], ip="10.8.1.7")              # клиент идёт через выход
         self.assertEqual(out[0][3] & 0xF, dnsproxy.RC_SERVFAIL)
         self.assertEqual(plain, [])
-        p = self._proxy([])                                             # страна без местного DNS — только ошибка
+        p = self._proxy([])                                             # без запасного DNS — только ошибка
         p._enc, p._udp = blocked, udp
         self.assertEqual(self.run_q(p, ["google.com"])[0][3] & 0xF, dnsproxy.RC_SERVFAIL)
         self.assertEqual(plain, [])
         self.assertIn('v["direct_down"]', read("app", "engine", "dns.py"))
-        self.assertIn('t("srv.pdns_direct_fb"', read("app", "static", "js", "server.js"))
+        self.assertIn('t("srv.pdns_direct_down"', read("app", "static", "js", "server.js"))
+        self.assertIn('t("srv.pdns_fb_used")', read("app", "static", "js", "server.js"))
 
 
 class RecoverRenamedTest(unittest.TestCase):

@@ -19,7 +19,15 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
-from .i18n import Msg, to_json
+from .i18n import Msg
+
+
+def _msg_json(v):
+    """Msg в ответе — {"$t": …}: кодировщик на C зовёт Python только для них (раньше весь ответ сначала копировался
+    на Python, to_json: на 1000 клиентах 16 мс на ответ вместо 6). Байты ответа те же."""
+    if isinstance(v, Msg):
+        return v.to_json()
+    raise TypeError(f"{type(v).__name__} is not JSON serializable")
 
 mimetypes.add_type("application/manifest+json", ".webmanifest")   # иконка на главный экран
 
@@ -323,7 +331,7 @@ class App:
                     self.wfile.write(body)
 
             def _json(self, code: int, obj, extra=()):
-                self._send(code, json.dumps(to_json(obj), ensure_ascii=False).encode(),
+                self._send(code, json.dumps(obj, ensure_ascii=False, default=_msg_json).encode(),
                            "application/json; charset=utf-8", [("Cache-Control", "no-store"), *extra])
 
             def _dispatch(self):
@@ -416,6 +424,22 @@ class App:
                     self._json(e.code, body, extra)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
+                except OSError as e:
+                    if e.errno == errno.ENOSPC:
+                        # сохранение не применилось (прежнее состояние цело): сказать, что делать, а не «внутренняя
+                        # ошибка: [Errno 28]» (П56)
+                        log.warning("%s %s: %s", self.command, path, e)
+                        self._json(507, {"detail": Msg("err.disk_full")})
+                    elif isinstance(e, TimeoutError) and getattr(self, "body_read", True) is False:
+                        # тело запроса не дошло за срок (медленная связь или нарочно): отказ, а не 500 с трассировкой
+                        self.close_connection = True
+                        self._json(408, {"detail": Msg("err.timeout")}, [("Connection", "close")])
+                    else:
+                        log.error("%s %s: %s\n%s", self.command, path, e, traceback.format_exc())
+                        try:
+                            self._json(500, {"detail": Msg("err.internal", detail=str(e)[:300])})
+                        except Exception:  # noqa: BLE001
+                            pass
                 except Exception as e:  # noqa: BLE001
                     log.error("%s %s: %s\n%s", self.command, path, e, traceback.format_exc())
                     try:

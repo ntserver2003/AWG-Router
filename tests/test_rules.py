@@ -16,7 +16,7 @@ os.environ.setdefault("PANEL_PASSWORD", "test-password")
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 
-from app import lists, traffic  # noqa: E402
+from app import dnsaddr, lists, srcaddr, traffic  # noqa: E402
 from app.store import Store  # noqa: E402
 from app import panel  # noqa: E402
 from app.api import backup, clients, exits, routing  # noqa: E402
@@ -195,6 +195,8 @@ class RestoreKeepsFieldsTest(unittest.TestCase):
                "settings.public_host",                  # внешний адрес этого сервера, а не из копии (restore_state)
                "settings.client_host",                  # адрес этого сервера, а не из копии
                "settings.extra_hosts",                  # тоже: дополнительные адреса этого сервера (#37)
+               "settings.out_hosts", "settings.out_main",   # исходящие адреса — этого сервера (1.25.0)
+               "settings.own_src",                      # с какого адреса выходит сам сервер — тоже
                "settings.telegram.backup_last", "settings.telegram.backup_error",
                "await_first"}                           # ждать первого подключения — только на этом сервере
 
@@ -217,7 +219,12 @@ class RestoreKeepsFieldsTest(unittest.TestCase):
                 clients.put_client_cps(R({"preset": "stun"}), pk)
                 panel.store.mutate(lambda s: s["settings"].update(panel_dns=True, panel_dns_enc="dot",
                                                                  shaping={"down": 100, "up": 50},
-                                                                 extra_hosts=["198.51.100.20"]))
+                                                                 extra_hosts=["198.51.100.20"],
+                                                                 out_hosts=["198.51.100.30"], own_src="198.51.100.30"))
+                # «Напрямую — второй адрес» у правила клиента и подключение выхода с него (1.25.0)
+                exits.edit_upstream(R({"bind": "198.51.100.30"}), x)
+                clients.put_client(R({"outbound": "up:" + x, "rules_mode": "custom", "note": "n",
+                                      "rules": [{"lists": ["ru"], "outbound": "direct@198.51.100.30"}]}), pk)
                 clients.put_client_host(R({"host": "198.51.100.20"}), pk)
                 panel.store.mutate(lambda s: s["routing"].update(balance={"on": True, "skip": [x]}, strict=True))
                 # правило с балансировкой (1.24.0) — его поля тоже в копии (без put_routing: тот удалил бы списки
@@ -225,13 +232,21 @@ class RestoreKeepsFieldsTest(unittest.TestCase):
                 panel.store.mutate(lambda s: s["routing"]["rules"].append(
                     {"id": "r_baltest", "lists": ["ru"], "outbound": "up:" + x, "enabled": True, "comment": "",
                      "balance": [x], "balance_fb": "direct"}))
+                # свой DNS правила с DoT и запасной DNS для «Напрямую» (1.25.0)
+                dl = next(l["id"] for l in panel.store.snapshot()["lists"] if l["kind"] == "domains")
+                panel.store.mutate(lambda s: s["routing"]["rules"].append(
+                    {"id": "r_dnstest", "lists": [dl], "outbound": "direct", "enabled": True, "comment": "",
+                     "dns": ["tls://dns.google", "77.88.8.8"]}))
+                panel.store.mutate(lambda s: s["settings"].update(fallback_dns=["https://dns.google/dns-query"],
+                                                                 fallback_dns_on=True))
                 st = panel.store.snapshot(texts=True)          # так состояние выглядит в резервной копии
                 new = backup.clean_backup_state(st)
             finally:
                 panel.store.mutate(lambda s: s.update(clients=st0["clients"], limits=st0["limits"], routing=st0["routing"],
                                                      shares=st0["shares"], cps=st0["cps"], chost=st0.get("chost", {})))
                 panel.store.mutate(lambda s: [s["settings"].pop(k, None) for k in ("panel_dns", "panel_dns_enc", "shaping",
-                                                                                   "extra_hosts")])
+                                                                                   "extra_hosts", "out_hosts", "own_src",
+                                                                                   "fallback_dns", "fallback_dns_on")])
                 panel.store.mutate(lambda s: [s["routing"].pop(k, None) for k in ("balance", "strict")])
                 exits.del_upstream(R({"replace": "direct"}), x)
 
@@ -248,7 +263,9 @@ class RestoreKeepsFieldsTest(unittest.TestCase):
                     yield from walk(u, w, f"{path}[{i}]")
         norm = lambda p: re.sub(r"\[\d+\]", "[]", re.sub(r"\.[A-Za-z0-9+/]{43}=", ".<pk>", re.sub(
             r"shares\.[\w-]{20,}", "shares.<tok>", p)))
-        lost = {norm(p) for p in walk(st, new)} - self.DROPPED
+        self.assertIn("outbound_src", json.dumps(st))       # в копии адрес — рядом с "direct", как поймёт 1.24.0
+        self.assertIn('"dns_all"', json.dumps(st))          # и DoT своего DNS — рядом с обычными адресами
+        lost = {norm(p) for p in walk(st, dnsaddr.to_disk(srcaddr.to_disk(new)))} - self.DROPPED
         self.assertEqual(sorted(lost), [], "add these fields to clean_backup_state (or to DROPPED with a reason)")
 
 
@@ -268,6 +285,82 @@ class FormatsTest(unittest.TestCase):
         self.assertEqual(sorted(used - panel.app.public_files), [])
         for f in panel.app.public_files:
             self.assertTrue(os.path.isfile(os.path.join(ROOT, "app", "static", f)), f)
+
+
+class FunctionImportsTest(unittest.TestCase):
+    """Импорт внутри функции (`from .notify import TGREQ`, `from . import webfront`) проверяется, только когда функция
+    выполняется, а широкий `except` вызывающего прячет ошибку: после деления engine.py на пакет (1.21.0) так молча
+    сломались «Проверка маршрута» (до 1.25.0) и версия модуля ядра без файла версии (проверка 1.25.0, А4). Здесь каждый
+    такой импорт в app/ сверяется с файлами без выполнения кода: модуль есть, имя в нём определено."""
+
+    APP = os.path.join(ROOT, "app")
+
+    @staticmethod
+    def defined(path: str) -> set:
+        import ast
+        with open(path, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        names = set()
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                for t in (node.targets if isinstance(node, ast.Assign) else [node.target]):
+                    names |= {n.id for n in ast.walk(t) if isinstance(n, ast.Name)}
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                names |= {(a.asname or a.name).split(".")[0] for a in node.names}
+        return names
+
+    def module(self, parts: list) -> str | None:
+        base = os.path.join(ROOT, *parts)
+        for p in (base + ".py", os.path.join(base, "__init__.py")):
+            if os.path.exists(p):
+                return p
+        return None
+
+    def test_imports_inside_functions(self):
+        import ast
+        import importlib.util
+        bad, seen = [], 0
+        for d, dirs, names in os.walk(self.APP):
+            dirs[:] = [x for x in dirs if x != "__pycache__"]
+            for n in names:
+                if not n.endswith(".py"):
+                    continue
+                path = os.path.join(d, n)
+                rel = os.path.relpath(path, ROOT)[:-3].split(os.sep)
+                pkg = rel[:-1]                          # пакет модуля (у __init__.py — сам пакет)
+                with open(path, encoding="utf-8") as f:
+                    tree = ast.parse(f.read())
+                for fn in ast.walk(tree):
+                    if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    for node in ast.walk(fn):
+                        if isinstance(node, ast.Import):
+                            seen += 1
+                            for a in node.names:
+                                if a.name.split(".")[0] != "app" and importlib.util.find_spec(a.name.split(".")[0]) is None:
+                                    bad.append(f"{path}: import {a.name}")
+                        elif isinstance(node, ast.ImportFrom):
+                            seen += 1
+                            if not node.level:
+                                if node.module.split(".")[0] != "app":
+                                    continue            # стандартная библиотека: её имена здесь не сверяем
+                                target = node.module.split(".")
+                            else:
+                                target = (pkg[:len(pkg) - node.level + 1] if node.level > 1 else pkg) + \
+                                    (node.module.split(".") if node.module else [])
+                            mod = self.module(target)
+                            if mod is None:
+                                bad.append(f"{path}: {'.' * node.level}{node.module or ''} — нет модуля {'.'.join(target)}")
+                                continue
+                            have = self.defined(mod)
+                            for a in node.names:
+                                if a.name not in have and self.module(target + [a.name]) is None:
+                                    bad.append(f"{path}: {'.' * node.level}{node.module or ''} import {a.name} — "
+                                               f"нет в {'.'.join(target)}")
+        self.assertGreater(seen, 10)
+        self.assertEqual(bad, [])
 
 
 class ProjectRulesTest(unittest.TestCase):
@@ -363,6 +456,77 @@ class ProjectRulesTest(unittest.TestCase):
                     for m in rx.finditer(text):
                         found.append(f"{n}: {m.group(0)[:80]}")
         self.assertEqual(found, [])
+
+
+    def test_regex_anchors(self):
+        """Проверка ввода регулярным выражением — до конца строки \\Z (или fullmatch), а не $: с match знак $ пропускает
+        перевод строки в конце, и «ab\\n» из копии попадал в имена наборов nftables (П14 полной проверки 1.25.0)."""
+        found = []
+        call = re.compile(r"re\.(?:compile|match|search|fullmatch)\(\s*r?(?:\"([^\"]*)\"|'([^']*)')\s*[,)]")
+        for d, _, names in os.walk(os.path.join(ROOT, "app")):
+            for n in names:
+                if not n.endswith(".py"):
+                    continue
+                with open(os.path.join(d, n), encoding="utf-8") as f:
+                    for i, line in enumerate(f, 1):
+                        for m in call.finditer(line):
+                            rx = m.group(1) or m.group(2) or ""
+                            if re.search(r"(?<!\\)\$", rx):
+                                found.append(f"{n}:{i}: {rx[:60]}")
+        self.assertEqual(found, [])
+
+    def test_list_id_from_backup_without_newline(self):
+        from app import checks
+        from app.web import HTTPError
+        st = {"lists": []}
+        for bad in ("ab\n", "ab\r\n", "AB"):
+            with self.assertRaises(HTTPError, msg=repr(bad)):
+                checks.list_id(st, bad, {"kind": "domains", "source": ""})
+        self.assertEqual(checks.list_id(st, "ab", {"kind": "domains", "source": ""}), "ab")
+
+
+    def test_helpers_compiled_in_the_image(self):
+        """Программы, которые панель запускает отдельным процессом (…/<имя>.py в app/), — в строке импорта Dockerfile:
+        python:alpine без .pyc, и каждый запуск компилировал бы их заново (app/ctflush.py в 1.25.0 там не было)."""
+        started = set()
+        for d, _, names in os.walk(os.path.join(ROOT, "app")):
+            for n in names:
+                if n.endswith(".py"):
+                    with open(os.path.join(d, n), encoding="utf-8") as f:
+                        started |= set(re.findall(r'^.*os\.path\.join\(.*"([a-z_]+)\.py"\)', f.read(), re.M))
+        with open(os.path.join(ROOT, "Dockerfile"), encoding="utf-8") as f:
+            line = next(ln for ln in f if 'python3 -c "import app.main' in ln)
+        self.assertTrue(started)
+        for m in sorted(started):
+            self.assertIn(f"app.{m}", line, m)
+
+
+
+class ReadmeFactsTest(unittest.TestCase):
+    """README ×4 (полная проверка 1.25.0, П7, П36, D5): «Фаервол» называет UDP-порт AmneziaWG (без него на хостинге со
+    своим фаерволом клиенты не подключатся), есть возврат на прошлую версию и раздел «если что-то не работает»;
+    шапка install.sh тоже называет AWGR_SRC_URL; release.yml не соберёт черновик без даты выпуска в CHANGELOG."""
+    FILES = {"README.md": ("> **Firewall:**", "### If something doesn't work"),
+             "README.ru.md": ("> **Фаервол:**", "### Если что-то не работает"),
+             "README.zh.md": ("> **防火墙：**", "### 如果出了问题"),
+             "README.fa.md": ("> **فایروال:**", "### اگر چیزی کار نکرد")}
+
+    def test_readmes(self):
+        for name, (fw, trouble) in self.FILES.items():
+            text = read(name)
+            line = next(x for x in text.splitlines() if x.startswith(fw))
+            self.assertIn("UDP", line, name)
+            self.assertIn(trouble, text, name)
+            self.assertIn("AWGR_SRC_URL=https://github.com/r-slashslash/AWG-Router/releases/download/vX.Y.Z/", text, name)
+            self.assertIn("100.100.100.200", text, name)
+        head = read("install.sh")[:3000]
+        self.assertIn("AWGR_SRC_URL=", head)
+
+    def test_changelog_date_checked(self):
+        rel = read(".github", "workflows", "release.yml")
+        self.assertIn('grep -qE "^## ${v#v} — [0-9]{4}-[0-9]{2}-[0-9]{2}', rel)
+        from app.version import VERSION
+        self.assertRegex(read("CHANGELOG.md"), rf"\n## {re.escape(VERSION)} — (\d{{4}}-\d{{2}}-\d{{2}}|unreleased)\n")
 
 
 if __name__ == "__main__":

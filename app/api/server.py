@@ -11,14 +11,22 @@ from ..i18n import Msg, MsgError, msg_of
 from ..panel import (app, engine, panel_url, store, tls, updates,
                      user_errors, write_status)
 from ..users import UserError
+from ..store import Store
 from ..version import VERSION
-from .. import checks
+from .. import checks, srcaddr
 
 # Ошибки настроек сервера (users.update_server) → поле формы «Сервер»; ошибки параметров AWG — по ключу
 SERVER_FIELDS = {"srv.bad_host": "public_host", "srv.bad_extra_host": "extra_hosts",
+                 "srv.bad_out_host": "out_hosts", "srv.out_hosts_max": "out_hosts", "srv.bad_out_main": "out_main",
+                 "srv.out_in_clients": "out_hosts", "srv.in_in_clients": "extra_hosts",
+                 "srv.out_main_removed": "out_main",
                  "srv.bad_client_host": "client_host", "srv.bad_dns": "client_dns", "srv.dns_v6": "client_dns",
                  "srv.bad_mtu": "client_mtu", "srv.bad_keepalive": "client_keepalive",
-                 "srv.bad_dns_enc": "panel_dns_enc", "srv.bad_port": "port", "srv.port_failed": "port",
+                 "srv.bad_dns_enc": "panel_dns_enc", "srv.bad_fallback_dns": "fallback_dns",
+                 "srv.fallback_dns_many": "fallback_dns", "srv.fallback_dns_self": "fallback_dns",
+                 "srv.fallback_dns_empty": "fallback_dns", "err.dns_name": "fallback_dns",
+                 "err.h3_unsupported": "fallback_dns",
+                 "srv.bad_port": "port", "srv.port_failed": "port",
                  "srv.port_dns": "port", "srv.bad_subnet": "address",
                  "srv.subnet_locked": "address", "srv.subnet_container": "address"}
 PARAM_ERRORS = ("srv.bad_param", "srv.bad_int", "srv.bad_range", "srv.bad_bool", "srv.bad_key", "srv.bad_junk")
@@ -76,14 +84,20 @@ def put_server(req):
         res = engine.srv.update_server(body)
     except (UserError, MsgError) as e:
         bad(e.msg, field=server_field(e.msg))
-    engine.reconcile_soon()
+    if "confirm" in res:
+        return res                     # браузер спросит «Да / Нет» и пришлёт снова (адреса не сохранены)
+    # адреса: проверить сейчас; сохранили снова — и неработавшие проверяются с начала
+    if "out_hosts" in body or "extra_hosts" in body or "client_host" in body:
+        st = store.snapshot()
+        engine.addrs_wake(retry=[*srcaddr.out_hosts(st), *engine.inbound_ips(st)])
+    engine.trigger()
     if tls.names() != names:
         tls.reconfigure()              # адрес панели или второй адрес сертификата сменился
     return res
 
 
 # ------------------------------------------------------- модуль ядра (рекомендуемый движок)
-ENGINE_HIDE_RE = re.compile(r"^[a-z]{3,10}(:\d{1,12})?$")
+ENGINE_HIDE_RE = re.compile(r"^[a-z]{3,10}(:\d{1,12})?\Z")
 # API-токен Cloudflare: 40 знаков у нынешних, но формат не обещан — латиница, цифры, «_», «-», «.» без пробелов
 CF_TOKEN_RE = re.compile(r"[A-Za-z0-9_.-]{20,200}")
 
@@ -177,7 +191,7 @@ def init_server(req):
     except (TypeError, ValueError):
         bad("srv.bad_port")
     user_errors(lambda: engine.srv.init_host(port, str(body.get("subnet") or "10.8.1.0/24")))
-    engine.reconcile_soon()
+    engine.trigger()
     return {"ok": True}
 
 
@@ -196,6 +210,16 @@ def _server_ips() -> list[str]:
     ips = [engine.public_v4, engine.srv.public_host(store.snapshot()), config.PUBLIC_HOST]
     ips += hostnet.global_ipv6()
     return [a for a in ips if a and tlsmgr._is_ip(a)]
+
+
+def _set_panel_ip(st: dict, ip: str) -> None:
+    """Адрес панели — IP: своя настройка, а то же, что PUBLIC_HOST в .env, — без своей (как на вкладке «Сервер»)."""
+    s = st["settings"]
+    Store.split_hosts(st)                  # адрес клиентов уже записан явно — смена адреса панели его не тронет
+    if ip.lower() == (config.PUBLIC_HOST or "").lower():
+        s.pop("public_host", None)
+    else:
+        s["public_host"] = ip
 
 
 def _need_web(host: str) -> dict | None:
@@ -251,6 +275,12 @@ def tls_set(req):
         if m:
             bad(m, field="cf_token")
     old_host = tls.host()
+    if domain and tlsmgr._is_ip(domain):
+        # «Адрес панели» — IP (1.25.0, вкладка «Система»): это адрес сервера в настройках (public_host), а не домен
+        # сертификата — так в сертификат по IP попадает и второй адрес (IPv6). Адреса клиентов он не трогает: у них
+        # свой «Входящий адрес сервера»
+        store.mutate(lambda st: _set_panel_ip(st, domain))
+        domain = ""
     # без проверки через Cloudflare токен на сервере не хранится
     tlsconf.update(domain=domain, source=src, cert=cert if src == "custom" else None,
                    key=key if src == "custom" else None, challenge="cloudflare" if token else None, cf_token=token)

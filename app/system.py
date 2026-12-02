@@ -36,6 +36,9 @@ HOST_UNIT = "/etc/systemd/system/awg-quick@.service"
 # только если таблицы ещё нет (при перезапуске службы действуют настоящие правила панели). Ошибка не
 # мешает запуску сервера: «-» и exit 0.
 HOLD_NAME = "awgr-hold-{iface}.nft"
+# IPv6 клиентов «до панели» (1.25.0, П11) — отдельным файлом и отдельной командой: на ядре с ipv6.disable=1 таблица ip6
+# не встанет, а в одном файле с правилами IPv4 её отказ уронил бы и их
+HOLD6_NAME = "awgr-hold6-{iface}.nft"
 UNIT_TEXT = f"""[Unit]
 Description=AmneziaWG via awg-quick for %I (AWG Router)
 After=network-online.target nss-lookup.target
@@ -45,6 +48,7 @@ Wants=network-online.target nss-lookup.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStartPre=-/bin/sh -c 'f={config.HOST_AWG_DIR}/{HOLD_NAME.format(iface="%i")}; [ -f "$$f" ] && command -v nft >/dev/null && ! nft list table ip {config.NFT_TABLE} >/dev/null 2>&1 && nft -f "$$f"; exit 0'
+ExecStartPre=-/bin/sh -c 'f={config.HOST_AWG_DIR}/{HOLD6_NAME.format(iface="%i")}; [ -f "$$f" ] && command -v nft >/dev/null && nft -f "$$f"; exit 0'
 ExecStart=/usr/local/bin/awg-quick up %i
 ExecStop=/usr/local/bin/awg-quick down %i
 ExecReload=/bin/bash -c 'exec /usr/local/bin/awg syncconf %i <(exec /usr/local/bin/awg-quick strip %i)'
@@ -477,6 +481,10 @@ def _endpoint(ep: dict, short: str) -> dict:
     aliases = [a for a in (ep.get("Aliases") or []) if a != short]
     if aliases:
         out["Aliases"] = aliases
+    if isinstance(ep.get("GwPriority"), int) and ep["GwPriority"]:
+        # сеть адреса подключена с GwPriority −1000: без него после смены порта маршрут по умолчанию контейнера мог
+        # уйти в неё — весь «Напрямую» с дополнительного адреса (П42 полной проверки 1.25.0)
+        out["GwPriority"] = ep["GwPriority"]
     return out
 
 
@@ -656,7 +664,9 @@ def recover_renamed() -> str | None:
         old = cands[-1]
         name = _RENAMED.fullmatch(old).group(1)
         if name in names:
-            return None                              # контейнер с обычным именем есть (пусть и выключен)
+            # контейнер с обычным именем есть: выключенный — не трогаем, а созданный и ни разу не запущенный (обрыв SSH
+            # между созданием и запуском при обновлении или смене порта) — запускаем: порт и конфиг у него уже свои
+            return _start_created(name)
     elif mf and mf.group(1) in names and mark["old"] not in names:
         old = name = mf.group(1)                     # смену прервали до переименования
     else:
@@ -685,6 +695,24 @@ def recover_renamed() -> str | None:
                 old, name)
     if by_mark:
         _port_mark(None)
+    recovered.append(name)
+    return name
+
+
+def _start_created(name: str) -> str | None:
+    """Контейнер сервера создан, но не запущен (State.Status «created») дольше RECOVER_AFTER: запустить. → имя или None."""
+    q = urllib.parse.quote
+    try:
+        info = docker_get(f"/containers/{q(name)}/json") or {}
+        if (info.get("State") or {}).get("Status") != "created" \
+                or time.time() - _docker_time(info.get("Created")) < RECOVER_AFTER:
+            return None
+        docker_api("POST", f"/containers/{q(name)}/update", body={"RestartPolicy": {"Name": "always"}})
+        docker_api("POST", f"/containers/{q(name)}/start", timeout=40)
+    except (SysError, OSError) as e:
+        log.warning("container %s was created and not started, could not start it: %s", name, e)
+        return None
+    log.warning("container %s was created and not started by an interrupted update or port change: started", name)
     recovered.append(name)
     return name
 

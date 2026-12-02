@@ -9,8 +9,8 @@
 # install.sh скачивает именно этот архив (releases/latest/download/awg-router.tar.gz), поэтому у
 # файла растёт счётчик скачиваний: установки и обновления панелей.
 #
-# Готовые образы: из того же коммита собираются образ панели (amd64, arm64) и образ сервера AWG
-# (только amd64: базовый amneziavpn/amneziawg-go другим не бывает) и уходят в
+# Готовые образы: из того же коммита собираются образ панели и образ сервера AWG (оба — amd64 и arm64: сервер
+# с 1.22.0 собирается из alpine и golang, они есть для обоих) и уходят в
 # ghcr.io/<владелец>/awg-router с тегами <VERSION> и server-<VERSION>. Их digest записывается в файл
 # IMAGES внутри архива: install.sh скачивает образ по digest вместо сборки на сервере (сборка ходит
 # в dl-cdn.alpinelinux.org и в GitHub по git, а они фильтруются в России, Китае, Иране — issue #8).
@@ -111,6 +111,9 @@ jobs:
           for a in 'id="ru"' 'id="zh"' 'id="fa"'; do
             grep -q "$a" "$f" || { echo "::error::$f has no $a section"; exit 1; }
           done
+          v="${{ steps.v.outputs.tag }}"
+          grep -qE "^## ${v#v} — [0-9]{4}-[0-9]{2}-[0-9]{2}\$" CHANGELOG.md \
+            || { echo "::error::CHANGELOG.md: the section of ${v#v} needs its date (## ${v#v} — YYYY-MM-DD)"; exit 1; }
           cp "$f" notes.md
 
       - name: Image name
@@ -152,13 +155,13 @@ jobs:
           provenance: false     # без манифестов аттестации: индекс читают и старые Docker
           tags: ${{ steps.img.outputs.repo }}:${{ steps.v.outputs.ver }}
 
-      - name: AmneziaWG server image (amd64)
+      - name: AmneziaWG server image (amd64, arm64)
         if: steps.v.outputs.state != 'published' || inputs.check
         id: server
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7
         with:
           context: awg-server
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: ${{ steps.v.outputs.state != 'published' }}   # проверка (check) ничего не публикует
           provenance: false
           tags: ${{ steps.img.outputs.repo }}:server-${{ steps.v.outputs.ver }}
@@ -208,7 +211,7 @@ jobs:
         if: steps.v.outputs.state != 'published'
         id: sbom_panel
         continue-on-error: true
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c  # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
         with:
           image: ${{ steps.img.outputs.repo }}@${{ steps.panel.outputs.digest }}
           format: spdx-json
@@ -220,7 +223,7 @@ jobs:
         if: steps.v.outputs.state != 'published'
         id: sbom_server
         continue-on-error: true
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c  # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
         with:
           image: ${{ steps.img.outputs.repo }}@${{ steps.server.outputs.digest }}
           format: spdx-json

@@ -58,6 +58,8 @@ class SniMixin:
         через прокси часто не работает и шёл бы к адресу из DNS клиента); «блок» — отказ.
         Неработающий выход — его резерв, как у TCP."""
         eff = self.resolve(out, st)
+        if isinstance(eff, nftgen.Addr):
+            return nftgen.addr_mark(eff.k)      # «Напрямую — адрес»: его метка, как у туннеля выхода
         if eff == "direct":
             return config.QUIC_DIRECT_MARK
         if isinstance(eff, int):
@@ -92,6 +94,8 @@ class SniMixin:
         eff = self.resolve(out, st)
         if eff == "block":
             return {"block": True}
+        if isinstance(eff, nftgen.Addr):
+            return {"mark": nftgen.addr_mark(eff.k), "acct": "direct"}      # трафик — в «Напрямую»
         if eff == "direct":
             return {"mark": 0, "acct": "direct"}
         u = next((x for x in st["upstreams"] if x["num"] == eff), None)
@@ -102,14 +106,20 @@ class SniMixin:
             pc = None
         acct = u["id"] if u else None           # для учёта трафика выхода (sniproxy считает байты)
         if pc and pc.kind == "socks5":
+            try:
+                mark = self.exit_mark(st, u)    # «Подключаться с адреса» выхода, как у hev (1.25.0, П32)
+            except Exception:  # noqa: BLE001 — адресу нет номера: выход и так лежит (bind_ok), не с адреса системы
+                return {"block": True}
             return {"socks": {"ip": (r.socks_ip if r and r.socks_ip else pc.socks["host"]), "port": pc.socks["port"],
-                              "user": pc.socks["user"], "password": pc.socks["password"]}, "acct": acct}
+                              "user": pc.socks["user"], "password": pc.socks["password"], "mark": mark},
+                    "acct": acct}
         return {"mark": nftgen.mark_for(eff), "acct": acct}
 
     @staticmethod
     def _acct_label(st: dict, out) -> str | None:
-        """Выход после резолва → ключ учёта трафика: "direct" | id выхода | None (блок)."""
-        if out == "direct":
+        """Выход после резолва → ключ учёта трафика: "direct" | id выхода | None (блок). «Напрямую — адрес» — тоже
+        «Напрямую»: в «За месяц по выходам» отдельной строки у адреса нет (решение владельца 2026-11-26)."""
+        if out == "direct" or isinstance(out, nftgen.Addr):
             return "direct"
         if out == "block":
             return None
@@ -208,6 +218,7 @@ class SniMixin:
     def _sync_sni(self, t: system.Target, st: dict) -> int | None:
         """Держит sniproxy.py запущенным, пока в правилах есть списки доменов.
         → порт для nftables или None (правила по доменам сейчас не действуют)."""
+        self._sni_wait = False
         gp, cps = self._policies(st)
         up_nums = {u["num"] for u in self._up_list(st)}
         policies, client_map = nftgen.layout(gp, cps, up_nums, self.sticky_nums())
@@ -220,6 +231,11 @@ class SniMixin:
         if not la:
             self._stop_sni()
             self.sni_state = {"state": "error", "error": Msg("sni.no_addr", iface=t.iface)}
+            # у интерфейса сервера ещё нет адреса (сервер поднимается: перезапуск, смена порта, обновление своего
+            # контейнера) — посредник не упал, ему негде слушать: 80/443 и QUIC таких клиентов — в блок, как без панели
+            # (sni_wait). Иначе интерфейс поднимался бы с правилами без блока до следующего прохода (проверка З)
+            self._sni_wait = True
+            self._sni_retry = 0.0           # остановили сами: когда адрес появится, запустить сразу, без паузы после падения
             return None
         listen, net = la
         if config.DRY_RUN:
@@ -277,6 +293,11 @@ class SniMixin:
                                                      for i, (l, o) in enumerate(policies[n]["domain"])],
                                 "acct": acct(policies[n])}
                             for n, m in marks.items()}}
+        # ручная смена выхода или адреса (1.25.0): посредник закрывает свои соединения этих клиентов, у которых путь
+        # стал другим (sniproxy.Sniffer.drop); номер растёт с каждой сменой — повтор того же он пропускает
+        drop = getattr(self, "_drop_sni", None)
+        if drop:
+            cfg["drop"] = drop
         mt = {lid: os.path.getmtime(p) if os.path.exists(p) else 0 for lid, p in {**files, **cidrs}.items()}
         h = _sha(json.dumps([cfg, mt], sort_keys=True))
         key = f"{t.key}|{listen}|{config.SNI_PROXY_PORT}"

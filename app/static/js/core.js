@@ -80,6 +80,7 @@ function toast(msg, bad = false) {
   const el = document.createElement("div");
   el.className = "toast" + (bad ? " bad" : "");
   el.textContent = msg;
+  el.onclick = () => el.remove();          // закрыть нажатием, не ждать 6 с
   // открытое окно (dialog) лежит в верхнем слое поверх всей страницы: сообщения — в нём, иначе их не видно
   // окно над окном (окно правила в окне клиента) — в верхнем
   const box = $("#toasts"), host = [...document.querySelectorAll("dialog[open]")].pop() || document.body;
@@ -95,6 +96,55 @@ function flashBar(el) {
   el.classList.remove("flash");
   void el.offsetWidth;            // заново запустить анимацию
   el.classList.add("flash");
+}
+
+/** Вопрос перед действием — в самой панели, не окном браузера (владелец 2026-11-27): кнопка на странице — полоса
+   сверху (#askbar, как «Изменения применятся после сохранения»), кнопка в окне — внизу этого окна, на месте его
+   кнопок. warn — текст оранжевым (что изменится). → true, если нажата кнопка действия; новый вопрос, уход с вкладки,
+   закрытие окна и Esc — false. */
+let askDone = null;
+function ask(text, { from = null, ok = "", danger = false, warn = false } = {}) {
+  if (askDone) askDone(false);
+  const dlg = from && from.closest ? from.closest("dialog[open]") : null;
+  const foot = dlg ? $(".modal-foot", dlg) : null;
+  const label = ok || (from && from.textContent.trim()) || t("btn.continue");
+  return new Promise((resolve) => {
+    const box = document.createElement("div");
+    box.className = foot ? "ask-in" : "ask-box";
+    box.innerHTML = `<div class="ask-text${warn ? " ask-warn" : ""}">${String(text).split(/\n{2,}/).map((p) => `<div>${esc(p)}</div>`).join("")}</div>
+      <span class="actions"><button type="button" class="btn sm" data-ask="0">${esc(t("btn.cancel"))}</button><button type="button" class="btn sm ${danger ? "danger-solid" : "primary"}" data-ask="1">${esc(label)}</button></span>`;
+    const bar = $("#askbar"), hidden = foot ? [...foot.children].filter((x) => !x.hidden) : [];
+    const onClose = () => done(false);
+    const onKey = (e) => { if (e.key === "Escape") done(false); };
+    function done(v) {
+      if (askDone !== done) return;
+      askDone = null;
+      box.remove();
+      hidden.forEach((x) => { x.hidden = false; });
+      if (foot) dlg.removeEventListener("close", onClose);
+      else { bar.hidden = true; document.removeEventListener("keydown", onKey); }
+      resolve(v);
+    }
+    askDone = done;
+    if (foot) {
+      hidden.forEach((x) => { x.hidden = true; });
+      foot.append(box);
+      dlg.addEventListener("close", onClose);
+    } else {
+      bar.replaceChildren(box);
+      bar.hidden = false;
+      document.addEventListener("keydown", onKey);
+      flashBar(bar);
+    }
+    $$("[data-ask]", box).forEach((b) => b.onclick = () => done(b.dataset.ask === "1"));
+    $(`[data-ask="${danger ? 0 : 1}"]`, box).focus({ preventScroll: true });
+  });
+}
+/** Уход с вкладки с несохранённым: вкладка не меняется, полоса «Сохранить» загорается — «Сохраните или отмените». */
+function barLeave(bar) {
+  const s = $("span", bar);
+  if (s) { s.textContent = t("bar.leave"); s.classList.add("ask-warn"); }
+  flashBar(bar);
 }
 
 class AuthError extends Error {}
@@ -118,7 +168,8 @@ async function api(method, path, body, timeoutMs = 0, headers = null) {
   let data = null;
   try { data = await r.json(); } catch { /* пусто */ }
   if (!r.ok) {
-    const err = new Error(data && data.detail ? tm(data.detail) : `HTTP ${r.status}`);
+    // ответ не JSON (502/504 обратного прокси перед панелью) — фраза, а не «HTTP 502» (П65)
+    const err = new Error(data && data.detail ? tm(data.detail) : t("err.http", { code: r.status }));
     err.field = data && typeof data.field === "string" ? data.field : null;
     err.key = data && data.detail && typeof data.detail.$t === "string" ? data.detail.$t : null;   // какая ошибка
     throw err;
@@ -190,7 +241,7 @@ function listName(id) {
   return l.kind === "country" ? countryName(l.source) : (l.source || l.id);
 }
 function exitName(v) {
-  if (v === "direct") return t("out.direct");
+  if (isDirect(v)) return directName(v);          // «Напрямую» или «Напрямую — адрес» (1.25.0)
   if (v === "block") return t("out.block");
   const u = typeof v === "string" && v.startsWith("up:") ? upstreamById(v.slice(3)) : null;
   return u ? u.name : t("out.deleted");
@@ -213,7 +264,7 @@ function ruleOutChip(r) {
   return `<span class="line bal-chip" title="${esc(t("bal.option"))}"><span aria-hidden="true">⚖</span> ${names.join(" · ") || esc(t("out.deleted"))}</span>`;
 }
 function outChip(v, extra = "") {
-  if (v === "direct") return `<span class="line direct">${esc(t("out.direct"))}${extra}</span>`;
+  if (isDirect(v)) return `<span class="line direct">${esc(directName(v))}${extra}</span>`;
   if (v === "block") return `<span class="line block">${esc(t("out.block"))}${extra}</span>`;
   if (typeof v === "string" && v.startsWith("up:")) {
     const u = upstreamById(v.slice(3));
@@ -224,21 +275,25 @@ function outChip(v, extra = "") {
 }
 /** чип фактического выхода (после резерва): direct | block | номер туннеля */
 function effChip(eff, wanted) {
-  const val = eff === "direct" || eff === "block" ? eff : "up:" + (upstreamByNum(eff) || {}).id;
-  if (wanted && wanted !== val) {
+  // фактический «direct» — с адреса системы; основной исходящий адрес — другой (1.25.0): это «Напрямую — адрес системы»
+  if (eff === "direct" && (S.addrs || {}).main) eff = "direct@system";
+  const val = isDirect(eff) || eff === "block" ? eff : "up:" + (upstreamByNum(eff) || {}).id;
+  if (wanted && !sameOut(wanted, val)) {
     const w = wanted.startsWith("up:") ? (upstreamById(wanted.slice(3)) || {}).name : null;
     const html = outChip(val, w ? ` <span class="sub">${th("out.instead", { name: `<bdi>${esc(w)}</bdi>` })}</span>` : "");
     return html.replace('class="line', 'class="line fallback');
   }
   return outChip(val);
 }
-function outOptions(selected, { inherit = null, exclude = null } = {}) {
+function outOptions(selected, { inherit = null, exclude = null, block = true } = {}) {
   const opts = [];
   if (inherit !== null) opts.push(["inherit", inherit]);
-  opts.push(["direct", t("out.direct")]);
+  // «Напрямую» — у каждого исходящего адреса своё, основной первым (1.25.0); неработающий — серый
+  opts.push(...directOptions(selected));
   for (const u of S.upstreams) if ("up:" + u.id !== exclude) opts.push(["up:" + u.id, u.name]);   // просто имя выхода: «Выход: Германия»
-  opts.push(["block", t("out.block")]);
-  return opts.map(([v, l]) => `<option value="${esc(v)}" ${v === selected ? "selected" : ""}>${esc(l)}</option>`).join("");
+  if (block) opts.push(["block", t("out.block")]);
+  const sel = opts.some(([v]) => v === selected) ? selected : isDirect(selected) ? "direct" : selected;
+  return opts.map(([v, l, off]) => `<option value="${esc(v)}" ${v === sel ? "selected" : ""} ${off ? "disabled" : ""}>${esc(l)}</option>`).join("");
 }
 /* балансировка и ограничение скорости */
 function balOn() { return !!(S.routing.balance && S.routing.balance.on); }
@@ -407,6 +462,8 @@ function showLogin() {
   document.title = "AWG Router";       // адрес и название сервера — только после входа
   pollOn = false;
   clearTimeout(pollTimer);
+  // окно над окном (окно правила) закрыло бы экран входа, и пароль печатался бы в его поле (П60)
+  if ($("#modal2").open) $("#modal2").close();
   closeModal();
   $("#app").hidden = true;
   $("#login").hidden = false;
@@ -477,7 +534,12 @@ async function refresh(auto = false) {
     // фоновый опрос шлёт отпечаток прошлого ответа: ничего не изменилось — сервер отвечает коротко, и
     // вкладка не перерисовывается (обновляются только время, процессор и память в шапке)
     const tagged = auto && S && S.tag;
-    const data = await api("GET", "state", undefined, STATE_TIMEOUT_MS, tagged ? { "X-State-Tag": S.tag } : null);
+    const hdr = {};
+    if (tagged) hdr["X-State-Tag"] = S.tag;
+    // скорость клиентов — только для вкладки «Клиенты» (решение владельца 2026-11-27): на других её никто не видит,
+    // а сервер ради неё опрашивает awg show; после перехода на «Клиенты» она приходит со следующим опросом
+    if (tab === "clients") hdr["X-Speeds"] = "1";
+    const data = await api("GET", "state", undefined, STATE_TIMEOUT_MS, Object.keys(hdr).length ? hdr : null);
     if (seq < stateShown) return;
     stateShown = seq;
     pollFails = 0;
@@ -519,9 +581,9 @@ async function refresh(auto = false) {
   if (auto && g && !g.inert && !anyModal() && (busy || listsBusy || JSON.stringify(S.routing.rules) !== rulesDrawn)) drawRoutingRules();
   // «Сервер» опрос тоже не перерисовывает, кроме блока «Движок AmneziaWG» (после смены движка он менялся только с
   // перезагрузкой страницы)
-  if (auto && tab === "server" && !anyModal()) drawEngine();
+  if (auto && tab === "server" && !anyModal()) { drawEngine(); drawAddrStatus(); }     // и состояния адресов (1.25.0)
   // трафик по правилам (1.24.0) — только цифры в готовых местах строк
-  if (auto && tab === "routing" && !anyModal()) { fillRuleTraffic(); drawClientRules(); }
+  if (auto && tab === "routing" && !anyModal()) { fillRuleTraffic(); drawClientRules(); drawServerAddrs(); }
   listsBusy = busy;
   // при фоновом опросе не трогаем вкладки с формами и результатами проверок
   if (auto && !["overview", "clients", "exits"].includes(tab)) return;
@@ -564,6 +626,7 @@ $("#tabs").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-tab]");
   if (!b) return;
   if (!leaveOk()) return;
+  if (askDone) askDone(false);                  // вопрос в полосе сверху — о кнопке прежней вкладки (А6)
   if (tab === "routing") routingDraft = null;
   tab = b.dataset.tab;
   if (tab === "server") { SRV = null; srvDraft = null; }
@@ -781,10 +844,20 @@ $("#modal2").addEventListener("close", () => {
   document.body.append($("#toasts"));
   if ($("#modal").open) { $("#modal").append($("#toasts")); return; }   // под ним окно клиента — оно на своём состоянии
   if (pendingS) { S = pendingS; pendingS = null; }
-  render();
+  renderKeep();
 });
 $("#modal").addEventListener("close", () => {
   document.body.append($("#toasts"));          // сообщения, начатые в окне, досматриваются после него
   if (pendingS) { S = pendingS; pendingS = null; }
-  if (tab !== "routing") render();
+  if (tab !== "routing") renderKeep();
 });
+/** перерисовать вкладку после окна, вернув набранное и не сохранённое в её полях: токен бота, название сервера,
+    «Обновлять списки каждые» стирались после «Сменить пароль», окна правила и т. п. (проверка 1.25.0, П61) */
+function renderKeep() {
+  const keep = typedFields();
+  render();
+  for (const [id, v] of keep) {
+    const el = $("#" + id);
+    if (el) { if (typeof v === "boolean") el.checked = v; else el.value = v; }
+  }
+}

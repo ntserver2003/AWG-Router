@@ -11,11 +11,12 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import copy
 import math
 import re
 
-from . import awgconf, config, cps, domains, limits, lists, notify, shaping
+from . import awgconf, config, cps, dnsaddr, dohttp, domains, limits, lists, notify, shaping, srcaddr, users
 from .i18n import Msg, MsgError
 from .store import ID_RE, Store, new_id
 from .web import HTTPError
@@ -65,9 +66,10 @@ def flag(v, default=None) -> bool:
     bool, так ломался только запрос, собранный вручную). default — значение, когда поле не прислано (None)."""
     if v is None and default is not None:
         return default
-    if not isinstance(v, bool):
-        bad("err.bad_value")
-    return v
+    try:
+        return users.check_flag(v)          # одна проверка галочки на панель (и на форму «Сервер», и на копию)
+    except users.UserError as e:
+        bad(e.msg)
 
 
 def name(v, maxlen: int = 40) -> str:
@@ -120,21 +122,68 @@ def client_key(pk) -> str:
 
 
 # ----------------------------------------------------------- куда идёт трафик
+# Проверка копии (clean_backup_state): «Напрямую — адрес» берётся с любым адресом по записи — какие адреса есть у этого
+# сервера, копия не знает; чужие адреса заменяет основным restore_state (srcaddr.normalize)
+_any_addr = contextvars.ContextVar("any_addr", default=False)
+
+
+@contextlib.contextmanager
+def any_address():
+    tok = _any_addr.set(True)
+    try:
+        yield
+    finally:
+        _any_addr.reset(tok)
+
+
 def outbound(st: dict, v, allow_inherit: bool = False) -> str:
-    """Выход: direct | block | up:<id> существующего выхода (у клиента ещё inherit — «как у всех»)."""
+    """Выход: direct | direct@<адрес> (1.25.0: «Напрямую» с исходящего адреса — system или один из дополнительных) |
+    block | up:<id> существующего выхода (у клиента ещё inherit — «как у всех»). «Напрямую — основной адрес» — просто
+    direct (srcaddr.fold): так он переезжает вместе с основным."""
     if not isinstance(v, str):
         bad("err.bad_outbound")
     if v in ("direct", "block") or (allow_inherit and v == "inherit"):
         return v
+    if v.startswith(srcaddr.PFX):
+        a = v[len(srcaddr.PFX):]
+        if _any_addr.get() and srcaddr.valid(a):
+            return v
+        if a == srcaddr.SYSTEM or a in srcaddr.out_hosts(st):
+            return srcaddr.fold(st, v)
+        bad(Msg("err.unknown_address", value=a[:60]))
     if v.startswith("up:") and Store.upstream(st, v[3:]):
         return v
     bad(Msg("err.unknown_outbound", value=v))
 
 
-def rules(st: dict, rules, self_dns: str | None = None) -> list[dict]:
+def bind(st: dict, v) -> str:
+    """С какого исходящего адреса выход подключается к своему серверу («Подключаться с адреса», 1.25.0): "" —
+    основной, "system" или один из дополнительных. Основной записывается пустым: он переезжает вместе с основным."""
+    if v in (None, ""):
+        return ""
+    if not isinstance(v, str) or not srcaddr.valid(v):
+        bad("err.bad_value")
+    if not _any_addr.get() and v != srcaddr.SYSTEM and v not in srcaddr.out_hosts(st):
+        bad(Msg("err.unknown_address", value=v[:60]))
+    return "" if not _any_addr.get() and srcaddr.fold(st, srcaddr.PFX + v) == "direct" else v
+
+
+def own_src(st: dict, v) -> str:
+    """С какого адреса выходит сам сервер (обновления, списки, сертификат; 1.25.0): "" — как в системе, иначе один из
+    дополнительных исходящих адресов."""
+    if v in (None, ""):
+        return ""
+    if not isinstance(v, str) or v not in srcaddr.out_hosts(st):
+        bad(Msg("err.unknown_address", value=str(v)[:60]))
+    return v
+
+
+def rules(st: dict, rules, self_dns: str | None = None, look=None) -> list[dict]:
     """Правила «списки → выход» (общие и клиента). self_dns — адрес, на котором слушает DNS на сервере: свой DNS
     правила с ним бесполезен (DNS на сервере не спрашивает сам себя, имена ушли бы к общим серверам), поэтому
-    при сохранении из панели он не принимается; копии и выходы проверяют без него, как до 1.22.0."""
+    при сохранении из панели он не принимается; копии и выходы проверяют без него, как до 1.22.0. look — при
+    сохранении из панели: имена шифрованных серверов своего DNS должны разбираться тем путём, которым пойдёт правило
+    (Engine.dns_names_check) — иначе ошибка у поля, а не правило, чьи сайты молча не открываются."""
     if not isinstance(rules, list) or len(rules) > config.MAX_RULES:
         bad("err.bad_rules")
     out = []
@@ -177,7 +226,7 @@ def rules(st: dict, rules, self_dns: str | None = None) -> list[dict]:
                 qa = quota_action(st, r.get("quota_action"), None)
             out[-1].update(quota=q, quota_action=qa)
             for k in ("quota_hit", "quota_warned"):
-                if isinstance(r.get(k), str) and re.match(r"^\d{4}-\d{2}$", r[k]):
+                if isinstance(r.get(k), str) and re.match(r"^\d{4}-\d{2}\Z", r[k]):
                     out[-1][k] = r[k]
         # ограничение скорости правила (1.24.0): на всех его клиентов вместе, Мбит/с; поле — только если задано
         for k in ("rate_down", "rate_up"):
@@ -190,8 +239,9 @@ def rules(st: dict, rules, self_dns: str | None = None) -> list[dict]:
         if Store.lst(st, ls[0])["kind"] == "domains":
             with field(f"rule_dns_{i}"):
                 dns = rule_dns(r.get("dns"))
-                if self_dns and self_dns in dns:
+                if self_dns and any(dnsaddr.host(e) == self_dns for e in dns):
                     bad(Msg("err.rule_dns_self", value=self_dns))
+                dns_names_known(dns, look, out[-1]["outbound"], st)
             if dns:
                 out[-1]["dns"] = dns
     return out
@@ -201,36 +251,34 @@ RULE_DNS_MAX = 2
 
 
 def rule_dns(v) -> list[str]:
-    """Свой DNS правила по сайтам: до двух IPv4 — списком или строкой (через запятую или пробел); пусто — []."""
-    import ipaddress
-    if v in (None, "", []):
-        return []
-    if isinstance(v, list):
-        items = [str(x).strip() for x in v]
-    elif isinstance(v, str):
-        items = re.split(r"[,\s]+", v)
-    else:
-        bad("err.bad_value")
-    out = []
-    for d in filter(None, items):
-        try:
-            a = ipaddress.ip_address(d)
-        except ValueError:
-            bad(Msg("srv.bad_dns", value=d[:60]))
-        if a.version != 4 or a.is_unspecified or a.is_multicast:
-            bad(Msg("err.rule_dns_v4", value=d[:60]))
-        if d not in out:
-            out.append(d)
-    if len(out) > RULE_DNS_MAX:
-        bad(Msg("err.rule_dns_many", n=RULE_DNS_MAX))
-    return out
+    """Свой DNS правила по сайтам: до двух записей — списком или строкой (через запятую или пробел): IPv4 (обычный DNS),
+    «https://…» (DoH) или «tls://…» (DoT, 1.25.0; dnsaddr); пусто — []."""
+    try:
+        return dnsaddr.entries(v)
+    except dnsaddr.DnsAddrError as e:
+        bad(Msg("err.rule_dns_many", n=RULE_DNS_MAX) if e.why == "many" else Msg("err.rule_dns_bad", value=e.value))
+
+
+def dns_names_known(entries, look, out: str = "direct", st: dict | None = None) -> None:
+    """Сохранение из панели: имя шифрованного DNS, у которого нет адреса, — ошибка. look(имена, выход) ищет их тем путём,
+    которым пойдёт правило (Engine.dns_names_check: через выход — через выход). Имена, которые уже стоят в правилах
+    (st), не проверяются: сохранение правил (включить, переставить) не ждёт поиска."""
+    if look and any(map(dnsaddr.is_h3, entries)) and not dohttp.h3_supported():
+        bad(Msg("err.h3_unsupported"))         # OpenSSL панели без QUIC: «h3://» не ответил бы никогда
+    have = {n for r in dnsaddr.rules_of(st) for n in dnsaddr.names(r.get("dns"))} if st else set()
+    names = [n for n in dnsaddr.names(entries) if n not in have]
+    if look and names:
+        got = look(names, out)
+        for n in names:
+            if n not in got:
+                bad(Msg("err.dns_name", name=n))
 
 
 def balance(st: dict, b) -> dict:
     """Балансировка: {"on": bool, "skip": [id выходов, которые в ней не участвуют]}."""
     if not isinstance(b, dict) or not isinstance(b.get("skip", []), list):
         bad("err.bad_value")
-    skip = [x for x in dict.fromkeys(b.get("skip") or []) if isinstance(x, str) and Store.upstream(st, x)]
+    skip = [x for x in dict.fromkeys(x for x in b.get("skip") or [] if isinstance(x, str)) if Store.upstream(st, x)]
     return {"on": flag(b.get("on"), False), "skip": skip}
 
 
@@ -287,7 +335,8 @@ def exit_config(text) -> awgconf.UpstreamConf:
     try:
         return awgconf.parse_upstream(str(text or ""))
     except awgconf.ConfigError as e:
-        bad(e.msg, field="config")
+        # ошибка прокси — о полях SOCKS5, а не обо всех полях окна сразу (П65)
+        bad(e.msg, field="socks" if getattr(e.msg, "key", "").startswith("cfg.socks") else "config")
 
 
 def fallback_loops(st: dict, uid: str, fb: str) -> bool:
@@ -330,7 +379,7 @@ def quic(v) -> bool:
     return v
 
 
-MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
+MONTH_RE = re.compile(r"^\d{4}-\d{2}\Z")
 
 
 def month(v) -> str | None:
@@ -354,7 +403,7 @@ def list_fields(body: dict, existing: dict | None = None) -> dict:
     src = str(body.get("source", existing["source"] if existing else "")).strip()
     if kind == "country":
         src = src.lower()
-        if not re.match(r"^[a-z]{2}$", src):
+        if not re.match(r"^[a-z]{2}\Z", src):
             bad("err.country_code")
         return {"kind": kind, "source": src, "name": str(body.get("name") or "")[:40]}
     elif kind == "asn":
@@ -374,7 +423,7 @@ def list_fields(body: dict, existing: dict | None = None) -> dict:
         nm = body.get("name") or (found[0] if found else urls[0].split("/")[2])[:40]
     elif kind == "url":
         urls = src.split()
-        if not urls or not all(re.match(r"^https?://\S+$", u) for u in urls):
+        if not urls or not all(re.match(r"^https?://\S+\Z", u) for u in urls):
             bad("err.urls")
         nm = body.get("name")
     else:
@@ -397,14 +446,14 @@ def list_id(st: dict, lid, fields: dict) -> str:
 
 
 # ------------------------------------------------------------------ клиент
-def client_policy(st: dict, body: dict, self_dns: str | None = None) -> dict:
+def client_policy(st: dict, body: dict, self_dns: str | None = None, look=None) -> dict:
     """Куда идёт клиент: выход («как у всех» — inherit), свои правила или общие, заметка."""
     mode = body.get("rules_mode", "inherit")
     if mode not in ("inherit", "custom"):
         bad("err.bad_value")
     return {"outbound": outbound(st, body.get("outbound", "inherit"), allow_inherit=True),
             "rules_mode": mode,
-            "rules": rules(st, body.get("rules") or [], self_dns) if mode == "custom" else [],
+            "rules": rules(st, body.get("rules") or [], self_dns, look) if mode == "custom" else [],
             "note": str(body.get("note") or "")[:120]}
 
 
@@ -434,7 +483,7 @@ def period(v) -> str:
     return v
 
 
-QUOTA_KEY_RE = re.compile(r"^(\d{4}-\d{2}|total)$")
+QUOTA_KEY_RE = re.compile(r"^(\d{4}-\d{2}|total)\Z")
 
 
 def quota_key(v) -> str | None:
@@ -460,8 +509,8 @@ def cps_entry(preset, values=None) -> dict | None:
 
 # ----------------------------------------------- свой адрес клиента, ссылка
 HOST_RE = re.compile(r"[A-Za-z0-9.\-:]{1,253}")     # адрес сервера в копии: IPv4, IPv6 или домен
-TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,40}$")    # личная ссылка клиента /s/<токен>
-HOSTNAME_RE = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")    # домен (адрес панели, «Проверка маршрута»)
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{20,40}\Z")    # личная ссылка клиента /s/<токен>
+HOSTNAME_RE = re.compile(r"(?=.{1,253}\Z)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")    # домен (адрес панели, «Проверка маршрута»)
 
 
 def host_text(v) -> str:
@@ -507,8 +556,8 @@ def shaping_limits(sh) -> dict:
 
 
 # ------------------------------------------------------------------ Telegram
-TG_TOKEN_RE = re.compile(r"^[0-9]{5,15}:[A-Za-z0-9_-]{30,60}$")
-TG_CHAT_RE = re.compile(r"^(-?[0-9]{1,20}|@[A-Za-z][A-Za-z0-9_]{4,31})$")
+TG_TOKEN_RE = re.compile(r"^[0-9]{5,15}:[A-Za-z0-9_-]{30,60}\Z")
+TG_CHAT_RE = re.compile(r"^(-?[0-9]{1,20}|@[A-Za-z][A-Za-z0-9_]{4,31})\Z")
 
 
 def telegram(st: dict, base: dict, body: dict, backup: bool = False) -> dict:

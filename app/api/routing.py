@@ -34,6 +34,19 @@ def forget_lists(gone: list[str]) -> None:
         lists.delete_cidrs(lid)
 
 
+def mutate_paths(fn):
+    """store.mutate для ручных правок выхода или адреса (правила, «По умолчанию», клиент): соединения, чей путь от этого
+    стал другим, оборвутся, когда встанут новые правила (Engine.note_change, 1.25.0). → (результат fn, есть ли такие —
+    тогда браузер скажет «Открытые соединения переподключатся по новому пути»)."""
+    old = store.snapshot()
+    res = store.mutate(fn)
+    return res, engine.note_change(old, store.snapshot())
+
+
+def reconnect(changed: bool) -> dict:
+    return {"reconnect": True} if changed else {}
+
+
 @app.put("/api/routing")
 def put_routing(req):
     body = req.json()
@@ -44,16 +57,17 @@ def put_routing(req):
         bal = checks.balance(st, body["balance"]) if "balance" in body else st["routing"].get("balance")
         strict = checks.strict(body["strict"] if "strict" in body else st["routing"].get("strict"))
         st["routing"] = {"default": checks.outbound(st, body.get("default")),
-                         "rules": checks.rules(st, body.get("rules", []), engine.dns_listen())}
+                         "rules": checks.rules(st, body.get("rules", []), engine.dns_listen(), engine.dns_names_check)}
         keep_quota_marks(old_rules, st["routing"]["rules"])
         if bal:
             st["routing"]["balance"] = bal
         if strict:
             st["routing"]["strict"] = True
         return drop_unused_lists(st, before - rule_lists(st["routing"]["rules"]))
-    forget_lists(store.mutate(fn))
+    gone, changed = mutate_paths(fn)
+    forget_lists(gone)
     engine.trigger()
-    return {"ok": True}
+    return {"ok": True, **reconnect(changed)}
 
 
 def keep_quota_marks(old_rules, rules: list[dict]) -> None:
@@ -84,7 +98,7 @@ def trace_target(client: str | None, ip: str) -> dict:
         except ValueError:
             bad("err.ip_or_domain")
         bad("tr.ipv6")           # в туннеле только IPv4: такой трафик отбрасывается
-    if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
+    if not re.match(r"^\d{1,3}(\.\d{1,3}){3}\Z", ip):
         via = None
         try:
             # как разберёт имя DNS клиента — через его выход (resolve_name), а не DNS провайдера хоста
@@ -184,11 +198,16 @@ def add_list(req):
     return {"id": lid, **(refresh_now_or_bg(lid) or {})}
 
 
+# что остаётся у правила страны при повторном «Применить для …»: имя, ограничения скорости, месячный лимит и его отметки
+KEEP_ON_APPLY = ("id", "comment", "quota", "quota_action", "quota_hit", "quota_warned", "rate_down", "rate_up")
+
+
 @app.post("/api/country-preset")
 def country_preset(req):
     """Готовое правило страны (countries.PRESETS): список страны по адресам и список её доменов — готовые или новые;
     с apply — ещё и два правила «Напрямую» в конце общих: по доменам со своим DNS страны и по адресам («Применить
-    для …» в «Обзоре»). Без apply — только списки: выбор страны в правиле добавляет правила в черновик сам."""
+    для …»), и запасной DNS для «Напрямую» — DNS страны. Повторное нажатие (1.25.0, владелец 2026-11-27) снова делает
+    правила страны такими, как при первом. Без apply — только списки."""
     body = req.json()
     p = countries.preset(body.get("cc"))
     if not p:
@@ -213,14 +232,21 @@ def country_preset(req):
             made.append(dom)
         if body.get("apply"):
             r = st["routing"]
-            # второе нажатие (две открытые вкладки) не добавляет те же правила ещё раз
-            have = {(tuple(x["lists"]), x["outbound"]) for x in r["rules"]}
-            r["rules"] = checks.rules(st, list(r["rules"]) + [x for x in (
-                {"lists": [dom], "outbound": "direct", "enabled": True, "comment": "", "dns": list(p["dns"])},
-                {"lists": [cc], "outbound": "direct", "enabled": True, "comment": ""})
-                if (tuple(x["lists"]), x["outbound"]) not in have])
+            # и повторное нажатие (владелец 2026-11-27): правила страны — снова такие, как делает кнопка: «Напрямую»,
+            # включены, у правила доменов — нынешний DNS страны, в конце общих (как при первом нажатии). Ограничения
+            # скорости, месячный лимит и имя, добавленные человеком, остаются; балансировка уходит — у «Напрямую» её нет.
+            # Другие правила с тем же единственным списком убираются: раньше в списке они перехватывали бы сайты страны
+            def country_rule(lists: list, extra: dict) -> dict:
+                old = next((x for x in r["rules"] if x["lists"] == lists), None) or {}
+                keep = {k: old[k] for k in KEEP_ON_APPLY if k in old}
+                return {"comment": "", **keep, "lists": lists, "outbound": "direct", "enabled": True, **extra}
+            mine = [country_rule([dom], {"dns": list(p["dns"])}), country_rule([cc], {})]
+            r["rules"] = checks.rules(st, [x for x in r["rules"] if x["lists"] not in ([dom], [cc])] + mine)
+            # и запасной DNS для «Напрямую» — DNS этой страны, включён (1.25.0, владелец 2026-11-26: заменяет вписанный)
+            st["settings"].update(fallback_dns=list(p["dns"]), fallback_dns_on=True)
         return {"country": cc, "domains": dom, "made": made}
-    out = store.mutate(fn)
+    out, changed = mutate_paths(fn)
+    out = {**out, **reconnect(changed)}
     for lid in out["made"]:          # новые списки — окно правила удалит их, если правило так и не сохранят
         refresh_now_or_bg(lid)
     engine.trigger()

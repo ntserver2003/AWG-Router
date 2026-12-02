@@ -22,7 +22,7 @@ QUICK_ONLY_KEYS = {"address", "dns", "mtu", "table", "preup", "postup",
 # ListenPort — занять порт сервера. Отбрасываем: порт туннеля выбирается случайно.
 LOCAL_ONLY_KEYS = {"fwmark", "listenport"}
 
-KEY_RE = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=$")
+KEY_RE = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=\Z")
 
 
 class ConfigError(MsgError, ValueError):
@@ -80,8 +80,8 @@ class UpstreamConf:
 
 SOCKS_MTU = 8500                   # как советует hev-socks5-tunnel: TCP он завершает сам
 _SOCKS_URL = re.compile(r"^socks(?:5h?|5)?://", re.I)
-_HOST_PORT_USER_PASS = re.compile(r"^([A-Za-z0-9.-]+):(\d{1,5}):([^:\s]+):(\S+)$")
-_HOSTNAME = re.compile(r"^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(?:\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$")
+_HOST_PORT_USER_PASS = re.compile(r"^([A-Za-z0-9.-]+):(\d{1,5}):([^:\s]+):(\S+)\Z")
+_HOSTNAME = re.compile(r"^(?=.{1,253}\Z)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(?:\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*\Z")
 
 
 def is_socks(text: str) -> bool:
@@ -89,8 +89,8 @@ def is_socks(text: str) -> bool:
     # «хост:порт» без логина — тоже прокси (форма выхода так его и понимает): раньше он уходил в разбор
     # конфига AWG и получал ошибку про ссылку vpn://
     return bool(_SOCKS_URL.match(t) or (("\n" not in t) and "[Interface]" not in t and
-                                        (_HOST_PORT_USER_PASS.match(t) or re.match(r"^[^\s/@]+@[^\s/@]+:\d+$", t)
-                                         or re.match(r"^[A-Za-z0-9.-]+:\d{1,5}$", t))))
+                                        (_HOST_PORT_USER_PASS.match(t) or re.match(r"^[^\s/@]+@[^\s/@]+:\d+\Z", t)
+                                         or re.match(r"^[A-Za-z0-9.-]+:\d{1,5}\Z", t))))
 
 
 def parse_socks(text: str) -> UpstreamConf:
@@ -105,9 +105,13 @@ def parse_socks(text: str) -> UpstreamConf:
             t = "socks5://" + t
         try:
             u = urllib.parse.urlsplit(t)
-            host, port = u.hostname or "", u.port
+            host = u.hostname or ""
         except ValueError:
             raise ConfigError(Msg("cfg.socks_bad")) from None
+        try:
+            port = u.port
+        except ValueError:                     # порт вне 0–65535 или не число — о порте, а не «не похоже» (П65)
+            raise ConfigError(Msg("cfg.socks_port")) from None
         if u.path not in ("", "/") or u.query or u.fragment:
             raise ConfigError(Msg("cfg.socks_bad")) from None
         user = urllib.parse.unquote(u.username or "")
@@ -396,6 +400,20 @@ def resolve_many(hosts, timeout: float) -> dict[str, str]:
     for th in ths:
         th.join(timeout + 1)
     return dict(res)
+
+
+def with_fwmark(setconf: str, mark: int) -> str:
+    """Текст `awg setconf` с меткой внешних пакетов туннеля (FwMark, 1.25.0): с какого исходящего адреса сервер
+    подключается к выходу. 0 — без метки (адрес системы); своя FwMark конфига выхода заменяется."""
+    lines = [ln for ln in setconf.split("\n") if ln.split("=", 1)[0].strip().lower() != "fwmark"]
+    if not mark:
+        return "\n".join(lines)
+    out = []
+    for ln in lines:
+        out.append(ln)
+        if ln.strip().lower() == "[interface]":
+            out.append(f"FwMark = {int(mark):#x}")
+    return "\n".join(out)
 
 
 def setconf_for(pc: UpstreamConf, ip: str) -> str:

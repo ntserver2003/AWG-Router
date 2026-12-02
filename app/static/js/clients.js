@@ -149,9 +149,10 @@ function quotaSwitched(u) { return !!(u.enabled && u.over_quota && u.quota_actio
 // варианты «Когда лимит исчерпан»: уведомить, блокировать, напрямую, другие выходы (не сам)
 function quotaOptions(u) {
   const sel = u ? u.quota_action : "notify";
-  const opts = [["notify", t("ex.qa_notify")], ["block", t("out.block")], ["direct", t("out.direct")]];
+  const opts = [["notify", t("ex.qa_notify")], ["block", t("out.block")], ...directOptions(sel)];   // «Напрямую — адрес»
   for (const x of S.upstreams) if (!u || x.id !== u.id) opts.push(["up:" + x.id, x.name]);
-  return opts.map(([v, l]) => `<option value="${esc(v)}" ${v === sel ? "selected" : ""}>${esc(l)}</option>`).join("");
+  const cur = opts.some(([v]) => v === sel) ? sel : isDirect(sel) ? "direct" : sel;
+  return opts.map(([v, l, off]) => `<option value="${esc(v)}" ${v === cur ? "selected" : ""} ${off ? "disabled" : ""}>${esc(l)}</option>`).join("");
 }
 function exitQuota(u) {
   const x = u.traffic || {}, used = (x.month_rx || 0) + (x.month_tx || 0);
@@ -210,14 +211,17 @@ bind.clients = () => {
 
 function goTab(name) {
   if (!leaveOk()) return;
+  if (askDone) askDone(false);                  // вопрос в полосе сверху — о кнопке прежней вкладки
   if (tab === "server" && name !== "server") { SRV = null; srvDraft = null; }
   tab = name; history.replaceState(null, "", "#" + tab); render(); window.scrollTo(0, 0);
 }
-/** Уход с вкладки с несохранёнными правками: правила маршрутизации и настройки сервера — спросить. */
+/** Уход с вкладки с несохранёнными правками маршрутизации или сервера: вкладка не меняется, полоса «Сохранить»
+    загорается — «Сохраните или отмените изменения» (владелец 2026-11-27: окон браузера нет). */
 function leaveOk() {
-  if (tab === "routing" && routingDirty()) return confirm(t("rt.leave"));
-  if (tab === "server" && srvDirty()) return confirm(t("srv.leave"));
-  return true;
+  const bar = tab === "routing" && routingDirty() ? $("#savebar") : tab === "server" && srvDirty() ? $("#s-bar") : null;
+  if (!bar) return true;
+  barLeave(bar);
+  return false;
 }
 
 /** Свой адрес сервера в конфиге клиента (#37): «как у всех» и адреса с вкладки «Сервер».
@@ -229,7 +233,7 @@ function hostSelect(id, cur, hint = "cl.host_hint") {
   if (cur && !opts.some(([v]) => v === cur)) opts.push([cur, cur]);
   return `<label class="field"><span>${esc(t("cl.host"))}</span>
     <select id="${id}" dir="auto">${opts.map(([v, l]) => `<option value="${esc(v)}" ${v === cur ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
-    <span class="hint">${esc(t(hint))}</span></label>`;
+    <span class="hint">${esc(t(hint))}</span>${id === "c-host" ? `<span class="hint warn-text" id="c-host-warn" hidden>${esc(t("cl.need_config"))}</span>` : ""}</label>`;
 }
 
 function addClient() {
@@ -241,7 +245,14 @@ function addClient() {
   `<button class="btn" data-close>${esc(t("btn.cancel"))}</button><button class="btn primary" id="n-save">${esc(t("cl.create"))}</button>`);
   const go = async () => {
     const name = $("#n-name").value.trim();
-    if (!name) { $("#n-name").focus(); return; }
+    if (!name) {                                // поле и так в фокусе: без сообщения нажатие ничего не меняло (П62)
+      const el = $("#n-name");
+      el.classList.add("invalid");
+      el.addEventListener("input", () => el.classList.remove("invalid"), { once: true });
+      el.focus();
+      toast(t("cl.name_required"), true);
+      return;
+    }
     if ($("#n-save").disabled) return;          // второй Enter, пока первый запрос идёт, — не второй клиент
     $("#n-save").disabled = true;
     try {
@@ -353,7 +364,7 @@ function editClient(pk, section = null) {
     <div id="c-pane-route" class="c-pane">
       <label class="field"><span>${esc(t("cl.default_exit"))}</span>
         <select id="c-out">${outOptions(draft.outbound, { inherit: t("out.inherit_now", { exit: exitName(S.routing.default) }) })}</select>
-        <span class="hint">${esc(t("cl.default_exit_hint"))}</span>
+        <span class="hint">${esc(t("cl.default_exit_hint"))}</span><span class="hint" id="c-out-bind">${bindHintHtml(draft.outbound)}</span>
       </label>
       <div class="field"><span>${esc(t("cl.rules"))}</span>
         <div class="seg" id="c-mode"><button type="button" data-v="inherit">${esc(t("cl.rules_global"))}</button><button type="button" data-v="custom">${esc(t("cl.rules_own"))}</button></div>
@@ -369,7 +380,7 @@ function editClient(pk, section = null) {
           <input type="date" id="c-exp" value="${esc(L.expires ? isoDay(L.expires) : "")}">
           <span class="hint">${esc(t("cl.expires_hint"))}</span></label>
         <div class="field"><span>${esc(t("cl.quota"))}</span>
-          <div class="input-btn"><input type="number" id="c-quota" min="0" step="any" inputmode="decimal" placeholder="${esc(t("cl.no_limit"))}" value="${L.quota ? +(L.quota / 1024 ** 3).toFixed(3) : ""}">
+          <div class="input-btn"><input type="number" data-field="quota_gb" id="c-quota" min="0" step="any" inputmode="decimal" placeholder="${esc(t("cl.no_limit"))}" value="${L.quota ? +(L.quota / 1024 ** 3).toFixed(3) : ""}">
             <select id="c-period" style="width:auto"><option value="month" ${L.period !== "total" ? "selected" : ""}>${esc(t("cl.per_month"))}</option><option value="total" ${L.period === "total" ? "selected" : ""}>${esc(t("cl.in_total"))}</option></select></div>
           <span class="hint">${esc(t("cl.quota_hint", { time: monthResetLocal() }))}</span></div>
       </div>
@@ -394,10 +405,11 @@ function editClient(pk, section = null) {
     hostSel.disabled = true;
     try {
       const r = await api("PUT", "hosts/" + encodeURIComponent(pk), { host: hostSel.value });
-      c.host = r.host; toast(t("cl.host_saved")); loadConnect(); refresh();
+      c.host = r.host; toast(t("cl.host_saved")); $("#c-host-warn").hidden = false; loadConnect(); refresh();
     } catch (e) { if (!(e instanceof AuthError)) toast(e.message, true); hostSel.value = c.host || ""; }
     hostSel.disabled = false;
   };
+  let cpsChanged = false;           // маскировку меняли в этом окне: строка «понадобится новый конфиг» остаётся
   const loadCps = async () => {
     const box = $("#c-cps-box");
     let info;
@@ -413,14 +425,15 @@ function editClient(pk, section = null) {
         <select id="c-cps"><option value="server" ${cur === "server" ? "selected" : ""}>${esc(srvLabel)}</option>
           ${presets.map((p) => `<option value="${p.id}" ${cur === p.id ? "selected" : ""}>${esc(cpsName(p.id))}</option>`).join("")}
           <option value="custom" ${cur === "custom" ? "selected" : ""}>${esc(t("cps.custom"))}</option></select>
-        <span class="hint">${esc(t("cl.cps_hint"))}</span></label>
+        <span class="hint">${esc(t("cl.cps_hint"))}</span>
+        <span class="hint warn-text" id="c-cps-warn" ${cpsChanged ? "" : "hidden"}>${esc(t("cl.need_config"))}</span></label>
       <div id="c-cps-custom" hidden></div>`;
     const sel = $("#c-cps"), custom = $("#c-cps-custom");
     const save = async (body) => {
       sel.disabled = true;
       try {
         const r = await api("PUT", "cps/" + encodeURIComponent(pk), body);
-        c.cps = r.cps; toast(t("cl.cps_saved")); loadConnect(); refresh();
+        c.cps = r.cps; toast(t("cl.cps_saved")); cpsChanged = true; $("#c-cps-warn").hidden = false; loadConnect(); refresh();
       } catch (e) { if (!(e instanceof AuthError)) toast(e.message, true); }
       sel.disabled = false;
     };
@@ -532,6 +545,9 @@ function editClient(pk, section = null) {
 
   $("#c-save").onclick = async () => {
     if (badNumber(["c-quota", "c-rd", "c-ru"])) return;
+    const btn = $("#c-save");
+    if (btn.disabled) return;                    // до трёх запросов подряд: второе нажатие — второй набор (П62)
+    btn.disabled = true;
     try {
       const name = $("#c-name").value.trim();
       if (name && name !== c.name) await api("PUT", "users/" + encodeURIComponent(pk), { name });
@@ -546,13 +562,16 @@ function editClient(pk, section = null) {
           rate_down: rd || null, rate_up: ru || null });
         if (r.enabled) toast(t("toast.client_enabled"));
       }
-      await api("PUT", "clients/" + encodeURIComponent(pk), {
+      const rr = await api("PUT", "clients/" + encodeURIComponent(pk), {
         outbound: $("#c-out").value, rules_mode: draft.rules_mode,
         rules: draft.rules_mode === "custom" ? draft.rules : [], note: $("#c-note").value.trim() });
       newLists.length = 0;                       // сохранены вместе с правилами клиента
-      closeModal(); toast(t("toast.saved_applying")); refresh();
+      closeModal(); toast(t("toast.saved_applying")); reconnectToast(rr); refresh();
     } catch (e) { toast(e.message, true); markField(e, document.querySelector("dialog[open]")); }
+    finally { btn.disabled = false; }
   };
+  const cOut = $("#c-out");
+  if (cOut) cOut.addEventListener("change", () => { $("#c-out-bind").innerHTML = bindHintHtml(cOut.value); });
   const reopen = async () => { await refresh(); editClient(pk, "connect"); };
   bindClientLinks(c, reopen);
   $("#c-toggle").onclick = async () => {
@@ -562,7 +581,7 @@ function editClient(pk, section = null) {
     } catch (e) { toast(e.message, true); }
   };
   $("#c-delete").onclick = async () => {
-    if (!confirm(t("cl.delete_confirm", { name: c.name || c.ip }))) return;
+    if (!await ask(t("cl.delete_confirm", { name: c.name || c.ip }), { from: $("#c-delete"), ok: t("btn.delete"), danger: true })) return;
     try {
       await api("DELETE", "users/" + encodeURIComponent(pk));
       closeModal(); toast(t("toast.client_deleted")); refresh();
@@ -594,7 +613,7 @@ function bindClientLinks(c, reopen) {
   if (bot) bot.onclick = () => copyText(c.bot_url);
   if (!renew) return;
   renew.onclick = async () => {
-    if (c.share_url && !confirm(t("cl.links_renew_confirm"))) return;
+    if (c.share_url && !await ask(t("cl.links_renew_confirm"), { from: renew })) return;
     renew.disabled = true;
     try {
       await api("POST", (c.share_url ? "shares-renew/" : "shares/") + encodeURIComponent(pk));

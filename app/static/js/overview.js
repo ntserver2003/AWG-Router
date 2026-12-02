@@ -5,7 +5,8 @@
 function viewOverview() {
   const counts = {}, assigned = {};
   for (const c of S.clients) {
-    counts[c.effective] = (counts[c.effective] || 0) + 1;
+    const e = isDirect(c.effective) ? "direct" : c.effective;     // «Напрямую» с любого адреса — одна строка
+    counts[e] = (counts[e] || 0) + 1;
     assigned[c.default] = (assigned[c.default] || 0) + 1;
   }
   const track = (cls, color, title, meta, side) => `
@@ -58,7 +59,7 @@ function viewOverview() {
   return `
   <div class="ov-grid">
     <div class="section-head ov-head ov-h1"><div><h2>${esc(t("ov.title"))}</h2><p class="muted small">${esc(t("ov.subtitle"))}</p></div>
-      <button class="btn" data-goto="exits">${esc(t("ov.add_exit"))}</button></div>
+      <button class="btn" data-goto="exits" data-add>${esc(t("ov.add_exit"))}</button></div>
     <div class="section-head ov-head ov-h2"><div><h2>${esc(t("ov.policy"))}</h2><p class="muted small">${esc(t("ov.policy_sub"))}</p></div>
       <button class="btn" data-goto="routing">${esc(t("btn.edit"))}</button></div>
     <div class="map-lines ov-c1">${lines}</div>
@@ -83,13 +84,12 @@ const COUNTRY_ORDER = { ru: ["ru", "cn", "ir"], zh: ["cn", "ru", "ir"], fa: ["ir
 function countryButtons() {
   if (S.routing.rules.length || !S.country_presets) return "";
   const order = (COUNTRY_ORDER[LANG] || COUNTRY_ORDER.ru).filter((cc) => S.country_presets[cc]);
-  return `<div class="cp-box"><p class="small muted">${esc(t("cp.hint"))}</p>
-    <div class="cp-btns">${order.map((cc) => `<button class="btn sm" data-cp="${cc}">${esc(t("cp.apply_" + cc))}</button>`).join("")}</div>
-    ${S.settings.panel_dns ? "" : `<p class="small muted">${esc(t("cp.dns_note"))}</p>`}</div>`;
+  return `<div class="cp-box">
+    <div class="cp-btns">${order.map((cc) => `<button class="btn sm" data-cp="${cc}">${esc(t("cp.apply_" + cc))}</button>`).join("")}</div></div>`;
 }
 async function applyCountry(cc, b) {
   const pseudo = Object.assign([{ dns: S.country_presets[cc].dns }], { _cc: true });
-  if (!panelDnsAsk(pseudo)) return;
+  if (!await panelDnsAsk(pseudo, b)) return;
   $$("[data-cp]").forEach((x) => { x.disabled = true; });
   try {
     await api("POST", "country-preset", { cc, apply: true });
@@ -103,7 +103,11 @@ async function applyCountry(cc, b) {
 }
 
 bind.overview = () => {
-  $$("[data-goto]").forEach((b) => b.onclick = () => { tab = b.dataset.goto; history.replaceState(null, "", "#" + tab); render(); });
+  // общий переход: закрывает вопрос в полосе сверху и прокручивает наверх; «Добавить выход» сразу открывает окно (П64)
+  $$("[data-goto]").forEach((b) => b.onclick = () => {
+    goTab(b.dataset.goto);
+    if (b.hasAttribute("data-add") && tab === "exits") editUpstream(null);
+  });
   $$("[data-probe]").forEach((b) => b.onclick = () => runProbe(b.dataset.probe, render));
   $$("[data-cp]").forEach((b) => b.onclick = () => applyCountry(b.dataset.cp, b));
 };

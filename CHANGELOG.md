@@ -3,6 +3,310 @@
 Panels compare their version with the latest GitHub release and show "update available" when
 it grows, so every user-visible change gets a new version.
 
+## 1.25.0 — 2026-11-29
+
+- **Outgoing server addresses.** **Server → Additional outgoing addresses** takes other IPv4 addresses of this server
+  (up to 16); the panel adds them to the system itself (host: `ip addr add … label <dev>:awgr`, recorded in
+  `data/addrs.json` and `data/own-addrs`, re-added after a reboot, removed with the field or on uninstall; container
+  mode: a Docker network `zz-awgr-out-K` with `com.docker.network.host_ipv4`, attached to the AWG container) and checks
+  each: a probe through the address's mark must see the same address as a probe bound to it. **Server outgoing
+  address** picks the main one (default — the system address). Every exit choice (Default, rules, their fallbacks and
+  quota actions, clients and their own rules, exits' fallbacks and quota actions, the Telegram path) lists **Direct —
+  address** per address, main first; in memory `direct@<ip>`/`direct@system`, on disk and in backups `direct` plus
+  `<field>_src`, so 1.24 reads Direct. Each address has its own mark (`ADDR_MARK_BASE + K`), `ip rule` and table
+  (`default via gw src IP`); host mode swaps the sender in `c_addr_nat` (`srcnat - 1`, before any masquerade).
+  Guards in `c_forward` and `c_addr_post` drop a marked packet leaving another way, from another address after NAT,
+  or with an unknown mark of the range; while rules are put in before the panel, address marks block.
+- **An address that stops working blocks, never leaks.** Two failed checks of an address that worked → `failed`:
+  what goes through it is blocked, its card on **Routing** is red, exit choices mark it "not working", an exit
+  connecting from it counts as down and follows its fallback, and Telegram gets `addr_down`/`addr_up`. An address that
+  never worked is taken out of the system (`bad`) until the Server tab is saved again.
+- **Exits connect from an address**: an exit's `bind` (**Connect from address** in its window, or the outgoing
+  address window) puts the address's mark on the tunnel itself (`FwMark` in the AmneziaWG config, `mark` in
+  hev-socks5-tunnel, `SO_MARK` in the SOCKS5 check). Under an exit through another server, exit choices say which
+  address it connects from.
+- **Routing → Server addresses**: incoming address cards (how many clients have each in their config) and outgoing
+  ones (what websites see and the country, where it is used); their windows tick clients (`PUT /api/addr-in`) or
+  Direct places and exits (`PUT /api/addr-out`, places from `GET /api/addr-places`). Unticked — back to the main
+  address. The route check shows the address.
+- **Changing the main outgoing address moves** everything on plain Direct to the new one; before saving, the Server
+  tab asks (`confirm: false` → what moves, where removed addresses are used, which clients lose their incoming
+  address). Removing a used address puts its places on the main one. Restoring a backup: addresses are the server's
+  own (`OWN_SETTINGS`), places with an address this server doesn't have go to the main one and the panel says where.
+- **Open connections follow a manual change**: saving routing, a client, an exit or an address window compares every
+  client's path before and after and closes only the connections whose path changed — conntrack entries in the AWG
+  network over netlink (`ctflush.py`, by client and destination; only the clients' entries are kept in memory, not the
+  whole table of a busy server), the domain handler's own connections
+  (`sniproxy.drop`) and QUIC verdicts of clients whose domain rules changed — then says "Open connections will
+  reconnect over the new path". Load balancing moves and fallbacks close nothing, as before.
+- **The server's own connections** (panel updates, lists, lego through a local CONNECT proxy, `install.sh` via
+  `AWGR_FROM`) can go out from a chosen address: **System → Address the server itself goes out from**; if it stops
+  working, from the system address.
+- **Incoming address apart from the panel address.** **Server incoming address** (`client_host`, now always written:
+  `Store.split_hosts` on every start, a domain also goes to `extra_hosts`) and **Additional incoming addresses** (IPs or
+  domains; a missing IP is added to the system and checked like an outgoing one; 1:1 NAT as on AWS counts as present)
+  replace **Server public address** and **Address in configs**. **System → Panel address** (an IP goes to
+  `public_host`, a domain to the TLS domain) no longer moves clients; the certificate window lost its domain field.
+  `install.sh` hands an address change of its own to the panel once (`data/client-host`): configs on the old address
+  follow it, as before 1.25.0.
+- **DNS on the server follows the address**: names of a client on Direct — address are asked from that address, and
+  when the DNS servers don't answer there, from the fallback DNS (below) — also from that address (`addr_marks` in the
+  dnsproxy config; each Direct path keeps its own "doesn't answer" state, the Server tab warns when any of them does).
+  Paths through an exit still never fall back.
+- **Fallback DNS for Direct is set by hand.** Until now, on a server in Russia, China or Iran the panel itself asked the
+  country's local DNS (plain) when encrypted DNS didn't answer on a Direct path. Now it is **Server → DNS → Fallback DNS
+  for "Direct"**: a checkbox and up to two servers (`settings.fallback_dns_on`, `fallback_dns`), off on a new install
+  and after an update; **Apply for Russia / China / Iran** fills in the country's DNS and turns it on (replacing what
+  was there). It works with any DNS encryption, only on Direct paths, from the same address; a fallback that doesn't
+  answer isn't asked for `DIRECT_RETRY` (clients get SERVFAIL at once) and is retried in the background. The Server tab
+  says "The DNS servers don't answer directly" and, under the fallback, "In use now" or "doesn't answer either".
+- **One slow name no longer switches Direct to the fallback DNS** (full audit of 1.25.0, П31). A name the resolver
+  took longer than the timeout to answer (its own name servers don't respond) or one lost UDP packet marked the DNS
+  servers of the path as not answering for `DIRECT_RETRY`: for two minutes every Direct client went to the fallback
+  (in 1.22.0–1.24.0 the automatic country DNS, plain); in this release before the fix, as such a name is slow at the
+  fallback too, the fallback was marked down as well and they all got SERVFAIL. Now a name without an answer starts one
+  background check of the same servers by the same path — `. NS` (any resolver answers it from its cache) to every
+  server at once, each on its own new connection outside the pool's queue, plain DNS with a second try, at most
+  `CHECK_TIMEOUT` (5 s); while it runs new names of that path go to the fallback, so real blocking (dropped SYN, RST,
+  dropped ClientHello, a connection frozen after the handshake, cut UDP 53 or 443) switches as fast as before. Only a
+  failed check marks the path down; the fallback gets the same check, and the probe every `DIRECT_RETRY` asks `. NS`
+  instead of a client's name. Names through an exit and names of rules without a path never go to the fallback, during
+  the check too; the Server tab warns only after a failed check. `dnsproxy.py` exits at once on SIGTERM (an HTTP/3
+  query thread held the exit up to 5 s). From the independent check of the fix: a SIGHUP that changes the fallback
+  while a name waits no longer writes the old fallback's failure into the new one (it then wasn't asked for two
+  minutes); a pooled DoH/DoT connection cancelled by the query deadline is closed instead of dropped; checks over
+  HTTP/3 have 16 threads of their own (a frozen entry keeps its thread until its deadline, and with 4 the next checks
+  queued and failed).
+- **Fixes from the independent check of P31.** A DoH/DoT connection cancelled right after its TLS handshake (the query
+  deadline, or the path check cancelling its other queries) no longer leaves its descriptor number "used by transport"
+  for up to 30 s: `open_conn` closed the socket the transport still owned, Linux gave that number to the next sockets,
+  and under a burst of hundreds of names new connections failed, path checks failed in a row and Direct paths went to
+  the fallback for two minutes (1000 clients on 17 paths, 300 dead names at once: 6–17 of 17 paths in 5 of 6 runs, up
+  to half the names SERVFAIL; now none). The same query already on its way waits for its answer instead of going to the
+  servers again (`Proxy.asking`): a dead name repeated every second or two held a pool connection per repeat until its
+  deadline, and every Direct name waited 3–9 s; the key keeps paths, rules without a path and the RD, CD, EDNS and DO
+  flags apart, each client gets its own ID and letter case, and followers take no `MAX_INFLIGHT` place (their own limits
+  and the path state in the key — below). With **Domain rules only for addresses from this DNS's answers**, an address
+  that isn't in the set yet goes there before the answer leaves (one `nft` command per batch in a thread, at most
+  `SET_WAIT` = 1 s while the panel rebuilds its table, counted as `set_late`): clients connect at once, and the first
+  connection to a new address went by the address rules — past the exit. A name that waited for the shared servers while the fallback was changed or switched off goes to the current
+  one. "The fallback DNS doesn't answer either" shows only together with "The DNS servers don't answer directly" (once
+  the shared servers answered again nobody asked the fallback, and the line stayed up to 15 minutes). A fallback written
+  by name (`tls://…`) on Direct — address with unencrypted shared servers that don't answer uses the address the panel
+  found when that path has nothing to ask (`name_hint`), instead of being marked down for two minutes. README: your own
+  AdGuard Home as a shared server answers one address 20 queries a second by default.
+- **The DNS cache keeps the query flags apart** (RD, CD, EDNS, DO; found while fixing the above, as old as DNS on the
+  server): a device that validates DNSSEC itself (systemd-resolved with `DNSSEC=yes`) got a cached answer without
+  signatures when a phone had asked the name first, and the name failed for it.
+- **Fixes from the check of the P31 fixes.** With **Domain rules only for addresses from this DNS's answers**, an
+  address that devices keep asking for no longer drops out of the `dom4` set after `SET_MIN` (30 minutes) — so since
+  1.24.0: a repeated `nft add element` doesn't renew the timeout of an element already in the set (Linux 6.8 never,
+  6.18 and 7.0 only with another timeout), and for minutes connections to the site went by the address rules and
+  Default, past the exit. A batch is now one `nft -f -` transaction "add with 1 s → delete → add with the timeout"
+  (`Proxy._nft_tx`): the timeout is renewed on every kernel, the address is never missing (100–1000 rewrites in a row,
+  not one of 1–4 million packets past the set on 6.8 and 7.0), and `resync` after a table rebuild is one nft process
+  instead of one per 2000 addresses (50 000 live addresses with 100 000 networks in the table: 15–18 s → 1.1–1.2 s).
+  Without CAP_NET_ADMIN in the initial namespace (Docker in LXC) nft refuses a transaction over `net.core.wmem_max`
+  ("Message too long", about 5000 addresses by default): such a batch is written in halves, and the size is remembered
+  (`_set_tx`). An answer that renews an address (TTL over `SET_MIN`) while the command adding it still runs waits for
+  that command as well. A device that repeats a question (Windows, Linux — every 1–2 s) no longer waits up to 20 s at
+  the start of real blocking: while a Direct path with a fallback is checked or down, a query doesn't join one that
+  still waits for the shared servers (`stage` in the key) and goes to the fallback itself; a repeat that joins a query
+  older than `JOIN_CHECK` (5 s) on a path that answered nothing for as long starts the path check at once — before,
+  a faster repeat of its own did (test VPS in Russia, real Cloudflare and Google, repeats every second: the longest
+  wait 10–15 s before the same-query fix, 20 s with it, now 6–10 s; a slow name on a busy working path starts no check).
+  Clients waiting for one query are limited — `JOIN_MAX` (1024) per query and `JOIN_ALL` (8192) in all, then SERVFAIL
+  at once (`join_full`): a flood of one query kept every copy in memory (3000 a second for 30 s: 35 → 224 MB and 40 % of
+  the queries unanswered; now 35 MB, all answered; 600 different dead names: 263 → 73 MB). "The fallback DNS
+  doesn't answer either" compares paths: with two **Direct — address** paths it showed for the other one's fallback.
+  Network tests: job `dns-set` (`tests/dns_set_check.py` on the kernels 6.8 and 7.x).
+- **Fixes from the check of those fixes.** A repeat that joins a query still waiting for encrypted DNS (DoH or DoT — the
+  shared servers or a rule's own DNS) for over `HEDGE_AFTER` (1.5 s) starts one second attempt of the same query by the
+  same path on a new connection (`_hedge`); the first answer of the two goes to everyone waiting and into the cache.
+  Before the same-query fix a repeat asked the server itself and covered a lost answer; with it the repeat waited for
+  the first query's deadline — 6–15 s instead of 1–4 where encrypted DNS answers only now and then (a server that loses
+  answers, a block that comes and goes) — and on a quiet path it also started a path check, so names went to the
+  unencrypted fallback while the path worked. The second attempt delays nothing: when the first ends without an answer
+  it is cancelled and the check and the fallback go as before (full blocking: the same times to the hundredth), and its
+  answer never takes a path out of "doesn't answer" or passes a running check — those stay with first attempts and
+  checks (otherwise a block passing every third query kept bringing the path back). At most `HEDGE_MAX` (8) per path at
+  once (each one waiting for a blocked server holds ~0.35 MB); plain DNS and `h3://` entries have none. GitHub machines,
+  80 ms, 15 minutes: a model of DNSPod DoH from Russia (8 % of answers lost) — names waiting over 5 s 5–15 → 0–4 for one
+  user (checks from repeats 3–11 → 0–4), 111–144 → 27–34 for five users; a block that freezes part of the queries (four
+  runs, names over 3 s of 300) — 10 %: 18–33 → 0–5, 30 %: 70–99 → 21–37, 70 %: 197 → 128 in all; connections that freeze
+  after a while — the longest wait 5.5 → 2.5 s, none at the fallback. Queries that go straight to the fallback (a Direct
+  path checked or down) have their own `MAX_INFLIGHT` places (`inflight_fb`): at the start of blocking the places were
+  held by queries waiting 10–20 s for the blocked servers, and on a big server every Direct client got SERVFAIL for 15 s
+  although the fallback answered at once (1000 devices, 300 new names a second: the first fallback answer after 5.0 s
+  instead of 15, SERVFAIL in the first 15 s 4492 → 450; 1000 a second: 14 951 → 2344). With Docker in an unprivileged
+  LXC container the panel's rule table with a country list doesn't fit `net.core.wmem_max` of the host (nft: "Message
+  too long"): the panel now says what to run on the host instead of nft's English error (README too). A set write that
+  nft refuses by size even at `SET_TX_MIN` addresses ends instead of trying every part. The network test "frozen after
+  the handshake" drops the client's TLS data records instead of counting bytes (red 4 times in 40, now 0 in 40).
+- **A rule's own DNS and the fallback DNS take DoH and DoT**: `77.88.8.8` (plain), `https://name[:port]/path` (DoH),
+  `tls://name[:port]` (DoT), the name or an IPv4 (`app/dnsaddr.py`). Each is asked exactly the way it is written — an
+  encrypted one that doesn't answer is never asked as plain DNS; the second entry is asked when the first doesn't
+  answer. A service name on the Direct path from the system address is resolved by the panel (cached,
+  `Engine.dns_lookup`) and given to dnsproxy.py as `tls://name#ip`; on a path through an exit or **Direct — address** the
+  panel doesn't look it up (that query would leave the server past the exit or from the system address) — dnsproxy.py
+  looks it up the same way (`_name_addr`, cached by TTL): the shared DNS servers through that exit or from that address;
+  from an address, when they don't answer, also the fallback entries that are addresses and the shared servers as plain
+  DNS. Saving from the panel refuses a new name that doesn't resolve the way the rule goes (`Engine.dns_names_check`;
+  through an exit or from an address — from the AWG network with that mark). On disk and in backups a rule's `dns` keeps only plain
+  addresses and the whole list goes to `dns_all`, so 1.24 asks the usual servers for such a rule instead of failing.
+- Pressing **Apply for …** again makes the country's rules what the first press made: Direct, on, the domain rule with
+  the country's current DNS, at the end of the shared rules; other rules with only that list go (they would catch the
+  country's sites first); a name, speed limits and a monthly limit someone added stay, balancing goes (Direct has none).
+  Before, a second press only added a missing rule.
+- **Server → DNS**: **DNS query encryption** comes right under **DNS on the server** (it is for those servers), then
+  the fallback DNS, then **Domain rules only for addresses from this DNS's answers**; the hints are shorter.
+  **System → Panel address** no longer says it doesn't change client addresses.
+- The Telegram bot shows "direct — address".
+- The bot's menu has no **Panel** button: **Backup** and **Refresh** share the second row; the panel
+  link stays the `/panel` command, and the `pn` button under older menu messages still opens it.
+- **Panel texts are shorter**: about forty hints, placeholders and confirmations say the same in fewer words in all
+  four languages (country rules, load balancing, lists, exits, server, clients, Telegram, sign-in code, updates,
+  certificate, backup); "For example:" is gone from placeholders; client hints point to **Additional incoming
+  addresses** (the old section name was left there). Ten texts of the old address fields, unused since the start of
+  1.25.0, are removed.
+- **No browser pop-ups.** Every question before an action is the panel's own (`ask()` in `core.js`): a button on the
+  page asks in a bar at the top, like "Changes apply after saving" (`#askbar`, outside `main`, so polling doesn't
+  redraw it); a button in a window asks at the bottom of that window in place of its buttons. Esc, closing the window,
+  another question or another tab mean "no". Twenty-two `confirm()` calls are gone; only the browser's own "Leave
+  site?" when closing a tab with unsaved changes stays. Leaving the Routing or Server tab with unsaved changes no
+  longer asks: the tab stays and its save bar lights up "Save or discard the changes".
+- **Server → save bar says what saving does**: the AWG server restart (port, subnet, server-side parameters), AmneziaVPN
+  app clients that lose the server after a port change, and — after the first **Save** — what moves with the addresses
+  (`confirm: false`); the second **Save** saves.
+- **An orange "Clients will need new configs."** appears under a field whose unsaved change needs them: port, subnet,
+  server incoming address, DNS servers (with DNS on the server — the first one), **DNS on the server**, server-side
+  obfuscation parameters; in the client window after changing its address or masking; in the incoming address window
+  while the ticks differ. The hints no longer say it all the time.
+- **Overview**: "No rules — all traffic goes through the default exit."; the two hints under **Apply for …** are gone.
+  **System → Domain and certificate** is **Certificate settings**, without the panel address line; **Get a certificate
+  now** moved into that window.
+- **Route check resolves a name through the client's exit again**: since 1.21.0 (the engine split into a package) the
+  lookup helper imported a module that no longer existed there, the error was swallowed, and names were resolved by
+  the panel's own resolver — on a server in Russia, China or Iran possibly a spoofed address.
+- **DoH over HTTP/2 and HTTP/3** (`app/dohttp.py`): Quad9 answers HTTP/1.1 with "505 HTTP Version Not Supported" and
+  Yandex closes the connection, so DoH to them — the shared servers with DoH encryption and `https://` entries — never
+  answered. A DoH connection now offers ALPN `h2, http/1.1` and speaks HTTP/2 when the server picks it (own frames over
+  `ssl`; HPACK without Huffman and without a dynamic table; only `:status` is read, the body is checked as a DNS answer).
+  A new entry `h3://name[:port]/path` is DoH over HTTP/3 only: QUIC from the system's OpenSSL 3.2+ through `ctypes` (the
+  panel image has it), in its own threads, the UDP socket with the path's mark; an ISP may cut it apart from HTTPS, so
+  it is written explicitly and the second entry is the spare. Saving refuses `h3://` where OpenSSL has no QUIC.
+- **Fixes from the independent review**: only **Additional incoming addresses** are added to the system (on clouds
+  with the public address outside — AWS, Oracle, Yandex Cloud — the panel put the address in client configs on the
+  interface at every start and called it "not working"), and an extra incoming IP not in the system waits until the
+  server's public address is known; an address keeps its last state over a panel restart (`data/addrs.json`), so
+  Direct — address isn't blocked until two checks pass after every update; Telegram after an exit never goes Direct,
+  also with a fallback "Direct — address"; a service name of a rule's own or the fallback DNS on Direct — address is
+  looked up from that address, not the system's; an outgoing or incoming address inside the clients' network is
+  refused; the kernel module's version via `modinfo` imported a module that isn't there (since 1.21.0) — a test now
+  checks every import inside a function; plain DNS no longer retries the same silent server over TCP (only a
+  truncated answer goes to TCP), so the fallback DNS takes over in about 2 s instead of 7–14; the connection reset
+  after a manual change keeps only clients' conntrack entries in memory; name lookups share one deadline; the
+  in-panel question is cancelled by the tab row too.
+- **DNS on the server answers every DNS query of the clients** (owner's answer to the full audit of 1.25.0, П5): with
+  it on, the ruleset gets a `c_dns` chain (`nat` prerouting, `dstnat`) that sends UDP and TCP port 53 from the clients'
+  interface to any other address to `dnsproxy.py` on the server's tunnel address. The second DNS in client configs,
+  a DNS typed into a device and private addresses no longer go past the exit or unencrypted; old configs need no new
+  import. The redirect stays in the rules before the panel: while the panel restarts, names don't resolve for a few
+  seconds instead of going another way.
+- **AmneziaWG server image for arm64 too** (П4): `release.yml` builds `linux/amd64,linux/arm64`; the installer refuses
+  a ready image of another CPU ("the ready image is for amd64, this server is arm64") and builds it on the server, checks
+  free space in Docker's root (3 GB) before a build and prunes the build cache after it (П6).
+- **The own AWG container runs without `--privileged`** (П24): `--cap-add=NET_ADMIN --cap-add=SYS_MODULE --device
+  /dev/net/tun`; checked on GitHub with amneziawg-go and with the kernel module. It takes effect at the next
+  `refresh_own_server` (update).
+- **Installer** (full audit of 1.25.0): after the last question a lost SSH session (SIGHUP) no longer stops it in the
+  middle of replacing the AWG container (П9), and a container left "created" by an interrupted update is started by the
+  panel itself (`system._start_created`); Docker Compose v5.6.1 and buildx v0.38.1 are pinned with sha256 per CPU
+  instead of "the latest from GitHub" (П22, `tools/upstream.py` watches them); `.env` and `.env.bak` are 0600 even when
+  they existed; `AWGR_DOMAIN` from the environment is checked like a typed one; "Run as root: sudo -i, then the same
+  command again"; the own AWG container NATs clients also on the interface of its default route (with outgoing address
+  networks Docker may rename it after a restart, П34); `awg-router uninstall` names clients the panel turned off (they
+  stay off without it, П67).
+- **Installer: why Docker Compose didn't install** (#57). The warning about the GitHub download now carries the reason
+  (curl's error, or a file that doesn't match its pinned sha256); if no package works either, the error names the
+  package it tried and shows the last lines of `data/apt.log`, or says the system's repositories have no Compose v2.
+- **Routing fixes from the full audit of 1.25.0.** Domain rules: a manual change of an exit now reconnects their sites
+  (a method shadowed by an attribute in `Sniffer`, П1); connections open before the redirect keep their path instead of
+  getting the handler's mark and going past the exit (`ct status dnat accept`, a reject for the mark in `c_forward`, П2);
+  SOCKS5 rules connect from the exit's **Connect from address** (П32); a reload failing in the first moments no longer
+  stops the handler (П18); HTTP with headers over 16 KB or a short first piece is read correctly (П21); QUIC of a client
+  not yet in the handler's settings is blocked (S11); an empty TLS record ends the read (S4). `c_prerouting` runs after
+  `wg-quick`'s premangle (`mangle + 10`), so a full-tunnel wg-quick on the host can't wipe exit marks (П10); IPv6 of
+  clients is closed in the rules before the panel too (`awgr-hold6-<iface>.nft`, П11); an exit with **Connect from
+  address** blocks until the address path is up after a restart (П12, П17); a new server network without the panel's
+  table gets a closed forward chain if the rules fail (П14); the cloud service address `100.100.100.200` (Alibaba) is
+  closed like `169.254.0.0/16` (П33); the exit NAT runs at `srcnat - 1` (П49); address guards skip `lo` (П48); a port
+  change keeps `GwPriority` of address networks (П42); a hung `awg show` no longer fails every pass: `awg show all dump`
+  without an answer in 10 s asks each AWG tunnel on its own, all at once with a 2 s limit, and only the hung exit is stale
+  (П27, З1 of the check of the fixes); a working address is checked again soon after the system network restarts (П29).
+- **Fixes from the check of the audit fixes** (leaks, install, update, rollback; З). While the panel isn't running,
+  domain rules no longer let their sites out by the address rules and Default (with Direct — from the server's
+  address; so since 1.21.0, З2): the rules before the tunnels (`_hold_rules`), the "before the panel" file and the
+  ruleset left when the panel stops put TCP 80/443 and UDP 443 of clients with domain rules into the block
+  (`nftgen.generate(sni_wait=True)`; all of them, not only `@dom4`: the set of a new table is empty). The stop ruleset
+  is also written when the handler had died before the stop; a handler that dies while the panel runs is handled as
+  before. With **Domain rules only for addresses from this DNS's answers**, `dnsproxy.py` keeps the live addresses of
+  its set in `data/dns-set.json` (every 60 s when they changed, and on SIGTERM) and puts them back at start: devices
+  use an address from their cache for up to `SET_MIN` without asking again, and after a restart, an update or a reboot
+  connections to such sites went past the handler (З8). Right after the filter is turned on (the box, or DNS on the
+  server with the box ticked) and after domain rules change (a rule, its exit, Default, a client's own rules, a list
+  in a rule, new contents of a list), all TCP 80/443 and QUIC of clients with domain rules go to the handler for
+  `DOM_WIDE_SECS` (30 min), as without the filter: a device that learned a site's address before keeps using it from
+  its cache, and the address isn't in the set (З10, owner's choice). Only the settings count, not the state of the
+  exits; the deadline is kept in `data/dom-wide.json` over a restart, and the first start with the filter on (the
+  update from 1.24.0, with no saved set) opens it too. A SIGUSR1 that comes while `dnsproxy.py` is still loading no
+  longer ends it. A new target (the AWG server restarted) starts the domain handler and DNS on the server in the same
+  pass: the pause after a crash (60 s) held them back when the server restarted within a minute of their start, and
+  for up to a minute domain rules didn't act (their sites by the address rules, with Direct — past the exit) and DNS
+  on the server didn't answer. A server interface without its tunnel address yet (the server coming up) blocks those
+  clients' web the same way instead of leaving the rules without the handler until the next pass, catches DNS for the
+  address in the server's config (`Address`) instead of not at all, and lets the handler and DNS start at once when
+  the address is there. At a stop the rules without the handler go first, before the handler and DNS are stopped (each
+  may take 5 s, Docker waits 10). `dnsproxy.py` writes the set before closing its clients (an idle TCP client held the
+  exit until the panel killed it, and the file wasn't written), keeps a SIGHUP that comes while it loads, and its file
+  goes when DNS on the server is turned off. One thread per AWG tunnel at most: an `awg` that can't be killed no
+  longer leaves a new thread every pass. The address network is compared with the container's default route by its
+  exact gateway (`172.80.0.1` matched a route via `172.80.0.17`, З5). `awg-router update` to a release older than
+  1.25.0 on ARM says first that the old installer's "did not come up … running again" is expected there (З6).
+  Uninstall without the panel image (an earlier uninstall removed it) no longer builds the panel just to run
+  `app.uninstall` (`install.sh`, `tests/e2e/cleanup.sh`, З9).
+- **DNS fixes**: DoH and DoT sockets use `TCP_NODELAY` (40–150 ms less per query, П3); at most 32 TCP connections per
+  client and an idle timeout (П43); DoH bodies over 64 KB, more than 100 control frames or a bad PING are refused (П44);
+  an HTTP/3 connection is replaced after 1000 queries (memory, П45); a service name keeps one address (`min`), so the
+  proxy isn't reloaded for a reordered answer (П47); a rule's own DNS whose first server is down is asked second for 60 s
+  (П30); the open files limit is raised.
+- **Sign-in and web**: an empty password or session key file is made again (written atomically, П15); failed sign-ins
+  count per /48 too (32), with one Telegram message per network (П16); `/api/restore` and `/api/backup/decrypt` take
+  backups up to the backup limit through the middleware (П26); a full disk is "507 out of disk space" (П56); a body
+  that stops arriving is "408" (W6); wrong types in a backup are a clear refusal, and restored files stay 0600 (П57).
+- **Telegram**: a changed bot token resets `offset` (П28); **Direct — main** goes from the main address (П53); exit names
+  with `&` and `<` are shown right, the status picture fits plain DNS, a refused saved picture is uploaded again
+  instead of "Couldn't", and after a Chat ID change the bot no longer deletes a message in another chat (П54); the
+  memory of sent notifications is pruned.
+- **Interface**: Persian isolates `vpn://`, `.conf`, `socks5://` (П38); messages in a window are at its top and close on
+  click (П39); the rule window fits a phone (П40); route check says a cloud service address is closed and names
+  **Direct — address** in a balance step (П50); errors of **Apply rules again**, **Sign out**, **Generate new** are shown
+  (П59); an expired session closes the window over the window (П60); typed fields survive closing a window (П61); an
+  empty client name says so, and the client window isn't saved twice (П62); contrast of warnings, muted text and dark
+  buttons (П63); **Add exit** on **Overview** opens the window (П64); the proxy port, quota and non-JSON errors are
+  clearer, and one typed letter no longer switches an exit to SOCKS5 (П65); deleting a client drops lists of its own
+  rules (П55).
+- **Faster** (full audit, optimization): address parsing is cached (`srcaddr._ipv4`), API answers are encoded by the C
+  encoder with `Msg` as `default` (same bytes), a pass makes one full state copy instead of four (`Store.peek`) and
+  computes client policies once; client speeds are measured and sent only for the **Clients** tab (`X-Speeds: 1`).
+- lego (the program that gets the HTTPS certificate) 5.6.0 → 5.7.0 (#55): new DNS providers and small fixes;
+  the flags the panel passes are the same.
+- Going back to 1.24.x: Direct with an address goes from the system address there (not blocked), exits connect from
+  it too, and addresses the panel added stay in the system until a reboot (the container mode's Docker networks stay
+  until removed: `docker network disconnect zz-awgr-out-N <AWG container>` and `docker network rm zz-awgr-out-N`; they
+  carry no traffic there). An incoming IP the panel added to the system works until a reboot. DNS on the server stops
+  catching other DNS servers' queries.
+
 ## 1.24.0 — 2026-11-25
 
 - **No traffic past the exits while default load balancing starts**: with no balanced exit up yet, `default_out` took

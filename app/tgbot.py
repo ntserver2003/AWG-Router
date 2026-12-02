@@ -80,7 +80,7 @@ TEXTS = {
         "ex_down": "🔴 {name} — не работает, его трафик: {to}",
         "ex_quota": "📦 {name} — лимит исчерпан, его трафик: {to}",
         "ex_none": "Выходов пока нет: весь трафик идёт напрямую. Выходы добавляются в панели.",
-        "o_direct": "напрямую", "o_block": "блокируется", "o_exit": "«{name}»",
+        "o_direct": "напрямую", "o_block": "блокируется", "o_exit": "«{name}»", "o_direct_at": "напрямую — {addr}",
         "cl_title": "<b>👥 Клиенты</b> · {n}", "cl_empty": "Клиентов пока нет.",
         "cl_legend": "🟢 в сети · ⚪ не в сети · ⏸ выключен",
         "cd_online": "🟢 В сети", "cd_seen": "⚪ Был в сети {ago} назад", "cd_never": "⚪ Ещё не подключался",
@@ -204,7 +204,7 @@ TEXTS = {
         "ex_down": "🔴 {name} — not working, its traffic: {to}",
         "ex_quota": "📦 {name} — limit used up, its traffic: {to}",
         "ex_none": "No exits yet: all traffic goes direct. Exits are added in the panel.",
-        "o_direct": "direct", "o_block": "blocked", "o_exit": "“{name}”",
+        "o_direct": "direct", "o_block": "blocked", "o_exit": "“{name}”", "o_direct_at": "direct — {addr}",
         "cl_title": "<b>👥 Clients</b> · {n}", "cl_empty": "No clients yet.",
         "cl_legend": "🟢 online · ⚪ offline · ⏸ turned off",
         "cd_online": "🟢 Online", "cd_seen": "⚪ Last seen {ago} ago", "cd_never": "⚪ Never connected",
@@ -327,7 +327,7 @@ TEXTS = {
         "ex_down": "🔴 {name} — 无法工作，其流量：{to}",
         "ex_quota": "📦 {name} — 限额已用完，其流量：{to}",
         "ex_none": "还没有出口：所有流量直连。出口在面板中添加。",
-        "o_direct": "直连", "o_block": "被阻止", "o_exit": "“{name}”",
+        "o_direct": "直连", "o_block": "被阻止", "o_exit": "“{name}”", "o_direct_at": "直连 — {addr}",
         "cl_title": "<b>👥 客户端</b> · {n}", "cl_empty": "还没有客户端。",
         "cl_legend": "🟢 在线 · ⚪ 离线 · ⏸ 已停用",
         "cd_online": "🟢 在线", "cd_seen": "⚪ {ago}前在线", "cd_never": "⚪ 从未连接",
@@ -445,7 +445,7 @@ TEXTS = {
         "ex_down": "🔴 {name} — کار نمی‌کند، ترافیک آن: {to}",
         "ex_quota": "📦 {name} — سقف تمام شده، ترافیک آن: {to}",
         "ex_none": "هنوز خروجی‌ای نیست: همهٔ ترافیک مستقیم می‌رود. خروجی‌ها در پنل اضافه می‌شوند.",
-        "o_direct": "مستقیم", "o_block": "مسدود", "o_exit": "«{name}»",
+        "o_direct": "مستقیم", "o_block": "مسدود", "o_exit": "«{name}»", "o_direct_at": "مستقیم — {addr}",
         "cl_title": "<b>👥 کلاینت‌ها</b> · {n}", "cl_empty": "هنوز کلاینتی نیست.",
         "cl_legend": "🟢 آنلاین · ⚪ آفلاین · ⏸ غیرفعال",
         "cd_online": "🟢 آنلاین", "cd_seen": "⚪ آخرین اتصال {ago} پیش", "cd_never": "⚪ هنوز وصل نشده",
@@ -541,6 +541,13 @@ TEXTS = {
         "rm_quota_reset": "✅ دسترسی شما دوباره روشن شد: ماه تازه‌ای شروع شده است.",
     },
 }
+
+
+def _button_refused(e: Exception) -> bool:
+    """Telegram не принял кнопку со ссылкой («Панель»), а не сохранённую картинку: отказ в file_id тоже говорит «URL»
+    («wrong file identifier/HTTP URL specified») — тогда картинку надо загрузить заново (П54)."""
+    s = str(e).lower()
+    return "url" in s and "file identifier" not in s
 
 
 def tr(lang: str, key: str, html_safe: bool = True, **params) -> str:
@@ -722,7 +729,9 @@ class Bot:
 
     def _save(self) -> None:
         try:
-            with open(STATE + ".tmp", "w") as f:
+            # 0600: в файле ключи личных ссылок клиентов (по ним открывается конфиг)
+            fd = os.open(STATE + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
                 json.dump(self._st, f)
             os.replace(STATE + ".tmp", STATE)
         except OSError as e:
@@ -1060,6 +1069,13 @@ class Bot:
             self._announce_update(c)
         if c.get("clients"):
             self._learn_name(c)
+        bot = c["token"].split(":", 1)[0]
+        if self._st.get("offset_bot") != bot:
+            # другой бот (сменили токен): номера событий у него свои — со старой отметкой Telegram молча выбросил бы его
+            # команды и приглашения, а панель писала бы «работает» (П28). Файл до 1.25.0 без номера — тот же бот
+            if self._st.get("offset_bot") is not None:
+                self._st["offset"] = 0
+            self._st["offset_bot"] = bot
         ups = notify._call(c["token"], "getUpdates",
                            {"offset": int(self._st.get("offset") or 0), "timeout": timeout,
                             "allowed_updates": ["message", "callback_query"]},
@@ -1190,10 +1206,12 @@ class Bot:
         """Управление — в одном сообщении: новое становится меню, прежнее убираем."""
         if not (isinstance(r, dict) and r.get("message_id")):
             return
-        for mid in self._panel_msgs:
-            self._delete(c, mid)
+        if self._st.get("panel_chat") in (None, str(c["chat_id"])):
+            for mid in self._panel_msgs:
+                self._delete(c, mid)        # номера — из этого же чата: после смены Chat ID удалилось бы чужое (П54)
         self._panel_msgs = [r["message_id"]]
         self._st["panel"] = self._panel_msgs
+        self._st["panel_chat"] = str(c["chat_id"])
         if photo:
             self._st["photo"] = r["message_id"]
         else:
@@ -1216,7 +1234,7 @@ class Bot:
                 self._set_panel(c, r, photo=True)
                 return r
             except notify.NotifyError as e:
-                if "url" in str(e).lower():
+                if _button_refused(e):
                     raise                   # кнопку «Панель» не приняли — решает show_menu
                 log.info("telegram: logo file_id refused (%s), uploading again", e)
         with open(LOGO, "rb") as f:
@@ -1295,7 +1313,7 @@ class Bot:
             except notify.NotifyError as e:
                 if "not modified" in str(e):
                     return
-                if "url" in str(e).lower():
+                if _button_refused(e):
                     raise                   # кнопку «Панель» не приняли — решает show_menu
                 log.info("telegram: picture not replaced in place (%s), sending anew", e)
         mp = self._st.get("menu_pic") or {}
@@ -1307,7 +1325,7 @@ class Bot:
                 self._set_panel(c, r, photo=True)
                 return
             except notify.NotifyError as e:
-                if "url" in str(e).lower():
+                if _button_refused(e):
                     raise
                 log.info("telegram: menu picture file_id refused (%s), uploading again", e)
         r = notify.send_photo(c["token"], c["chat_id"], png, caption, c["via"], html=True, markup=markup,
@@ -1619,20 +1637,16 @@ class Bot:
     def _back_server(self, c: dict) -> list:
         return [(tr(c["lang"], "b_back_server"), "sv")]
 
-    def _menu_kb(self, c: dict, url: bool = True) -> dict:
+    def _menu_kb(self, c: dict) -> dict:
         L = c["lang"]
         b = lambda key, data: {"text": tr(L, key, False), "callback_data": data}
-        p = self.ops.panel() if url else {}
-        panel = ({"text": tr(L, "b_panel", False), "url": p["url"]} if p and not p.get("ssh")
-                 else b("b_panel", "pn"))
-        # «Обновить» — заново читает цифры в шапке меню
+        # «Обновить» — заново читает цифры в шапке меню. Кнопки «Панель» нет (владелец 2026-11-29): ссылка на панель —
+        # командой /panel; «pn» под старыми сообщениями меню по-прежнему открывает её экран
         return {"inline_keyboard": [[b("b_server", "sv"), b("b_clients", "cl:0")],
-                                    [panel, b("b_backup", "bk")],
-                                    [b("b_refresh", "m")]]}
+                                    [b("b_backup", "bk"), b("b_refresh", "m")]]}
 
     def show_menu(self, c: dict, msg: dict | None, note: str = "", move: bool = False) -> None:
-        """Главное меню. Кнопка «Панель» — сразу ссылка; если Telegram её не примет (адрес ему
-        не нравится), — экран со ссылкой."""
+        """Главное меню: картинка с цифрами и кнопки «Сервер», «Клиенты», «Копия», «Обновить»."""
         # адрес сервера — видно, какой это сервер, если ботов несколько
         L = c["lang"]
         d = self._menu_info()
@@ -1656,13 +1670,7 @@ class Bot:
             except OSError as e:
                 log.warning("telegram logo: %s", e)
                 self._send(c_, "<b>AWG Router</b>\n" + t_, m_, panel=True)
-        try:
-            show(c, text, self._menu_kb(c))
-        except notify.NotifyError as e:
-            if "url" not in str(e).lower():
-                raise
-            log.info("telegram: panel button refused (%s)", e)
-            show(c, text, self._menu_kb(c, url=False))
+        show(c, text, self._menu_kb(c))
 
     def show_panel(self, c: dict, msg: dict | None) -> None:
         L = c["lang"]
@@ -1681,15 +1689,18 @@ class Bot:
             self._show(c, text, kb(self._back(c)), msg)
 
     def out_label(self, c: dict, out, st: dict) -> str:
-        """Выход из настроек ('direct' | 'block' | 'up:<id>') или фактический (номер туннеля)."""
+        """Выход из настроек ('direct' | 'direct@<адрес>' | 'block' | 'up:<id>') или фактический (номер туннеля)."""
         L = c["lang"]
-        if out == "direct":
+        if out == "direct" or out == "direct@system":
             return tr(L, "o_direct")
+        if isinstance(out, str) and out.startswith("direct@"):      # «Напрямую — адрес» (1.25.0)
+            return tr(L, "o_direct_at", False, addr=out[7:])
         if out == "block":
             return tr(L, "o_block")
         for u in st.get("upstreams", []):
             if out == "up:" + u["id"] or out == u.get("num"):
-                return tr(L, "o_exit", name=u["name"])
+                # без экранирования: подпись идёт параметром в tr, который экранирует сам (иначе «&amp;»; П54)
+                return tr(L, "o_exit", False, name=u["name"])
         return str(out)
 
     def show_server(self, c: dict, msg: dict | None) -> None:
@@ -2066,7 +2077,10 @@ class Bot:
                  else tr(L, "rt_res", target=target, ip=ip, out=out)]
         steps = r.get("steps") or []
         match = next((s for s in steps if isinstance(s, Msg) and s.key == "tr.match"), None)
-        if any(isinstance(s, Msg) and s.key == "tr.local" for s in steps):
+        cloud = next((s for s in steps if isinstance(s, Msg) and s.key == "tr.cloud_meta"), None)
+        if cloud:                              # служебный адрес облака: закрыт всегда, не «по умолчанию» (П50)
+            lines.append(uitext.text(L, cloud))
+        elif any(isinstance(s, Msg) and s.key == "tr.local" for s in steps):
             lines = [tr(L, "rt_res_ip", ip=ip, out=tr(L, "o_direct")), tr(L, "rt_local")]
         elif match:
             lines.append(tr(L, "rt_rule", list=self.ops.list_name(match.p.get("list")),
