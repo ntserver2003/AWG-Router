@@ -85,7 +85,7 @@ class Peer:
 
     @property
     def installer_name(self) -> str:    # fork: `#_Name = <name>`, the panel's name when clientsTable has none
-        return next((m.group(1).strip() for c in self.comments if (m := re.match(r"#_Name = (.+)$", c))), "")
+        return next((m.group(1).strip() for c in self.comments if (m := re.match(r"#_Name = (.+)\Z", c))), "")
 
     @property
     def ip(self) -> str | None:
