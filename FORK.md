@@ -10,6 +10,7 @@
 | `app/static/js/system.js` | The "What's new" link opens this fork's release. |
 | `Dockerfile`, `awg-server/Dockerfile` | `org.opencontainers.image.source` points to this fork, so the images in `ghcr.io/ntserver2003/awg-router` are linked to this repository. |
 | `app/awgserver.py`, `tests/test_fork_peer_comments.py` | `#` comments inside a `[Peer]` block survive the panel's rewrites of the server config. They're written back right after `[Peer]`, where amneziawg-installer keeps `#_Name = <name>`. Without this, the installer and bots built on it, such as awgram, lose all their clients on the panel's first write. In a client disabled in the panel, they're commented out (`# #_Name = …`), so the installer doesn't see it. Comment lines with control characters are dropped when a backup is restored. |
+| `app/awgserver.py`, `app/users.py`, `tests/test_fork_peer_name.py` | A client with no name in `clientsTable` gets the name from its own `#_Name = <name>` line, so clients added by the installer or awgram show up named in the panel and its log. A name set in the panel always wins. |
 | `.github/workflows/sync-upstream.yml` | Daily sync with upstream, plus publishing releases (see below). |
 | `tools/fork-rerelease.sh` | Releases the current version again from `main` (see below). |
 | `FORK.md` | This file. |
