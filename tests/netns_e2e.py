@@ -23,20 +23,22 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from app import config, nftgen, web  # noqa: E402
 
 NS = ["cli", "amz", "inet", "up1"]
-TARGETS = {"foreign": "8.8.8.8", "russian": "77.88.55.242", "metadata": "169.254.169.254"}
+TARGETS = {"foreign": "8.8.8.8", "russian": "77.88.55.242", "metadata": "169.254.169.254", "azure": "168.63.129.16"}
 SERVER = r"""
 import socket,sys,threading
 def tcp(port):
     s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("0.0.0.0",port)); s.listen(16)
     while True:
         c,a=s.accept(); c.sendall((sys.argv[1]+" from "+a[0]).encode()); c.close()
-def udp(addr):
-    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind((addr,443))
+def udp(addr,port):
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind((addr,port))
     while True:
         d,a=s.recvfrom(512); s.sendto((sys.argv[1]+" from "+a[0]).encode(),a)
-threading.Thread(target=tcp,args=(443,),daemon=True).start()
+for port in (443, 853):
+    threading.Thread(target=tcp,args=(port,),daemon=True).start()
 for addr in sys.argv[2:]:
-    threading.Thread(target=udp,args=(addr,),daemon=True).start()
+    for port in (443, 853):
+        threading.Thread(target=udp,args=(addr,port),daemon=True).start()
 tcp(80)
 """
 # DNS (UDP и TCP 53): отвечает своим именем и адресом спросившего — видно, кто ответил (П5 полной проверки 1.25.0)
@@ -293,6 +295,45 @@ def web_without_handler():
     return res
 
 
+def docker_ports():
+    """Т3 проверки Т: сеть Docker сервера закрыта клиентам (Л1.08), а опубликованный порт открыт, как всем в интернете.
+    «Контейнер» — inet (172.20.0.1:80), «сеть Docker» — 172.20.0.0/24, публикация — DNAT 172.20.0.2:8080 → 172.20.0.1:80,
+    как ставит Docker для `-p 8080:80` на хосте. Код до Т3 (`ct status != dnat`) отказывал и опубликованному."""
+    def go(addr, port):
+        return sh("cli", sys.executable, "-c", CLIENT, addr, "10.8.1.2", str(port), timeout=10).stdout.strip()
+    nft("amz", "table ip dk {\n chain pre {\n  type nat hook prerouting priority dstnat; policy accept;\n"
+               "  ip daddr 172.20.0.2 tcp dport 8080 dnat to 172.20.0.1:80\n }\n}\n")
+    res = []
+    for how, dock in (("закрыты", {"nets": ["172.20.0.0/24"], "dns": []}), ("видны (галочка)", None)):
+        panel_apply({"rules": [], "default": "direct"}, {}, docker=dock)
+        pub, closed = go("172.20.0.2", 8080), go("172.20.0.1", 80)
+        res += [check(f"сети Docker {how}: опубликованный порт открыт ({pub})", pub.startswith("DIRECT")),
+                check(f"сети Docker {how}: служба контейнера без публикации — {'отказ' if dock else 'открыта'} ({closed})",
+                      closed.startswith("FAIL" if dock else "DIRECT"))]
+    assert sh("amz", "nft", "delete", "table", "ip", "dk").returncode == 0
+    # У6 проверки У: сервер на хосте, опубликованный порт на внешнем адресе сервера (DNAT Docker к контейнеру). Метку выхода
+    # политика ставила раньше подмены адреса, и соединение клиента с «По умолчанию» — выход уходило в туннель выхода с
+    # адресом контейнера — служба не открывалась (так было и в 1.25.0). «Блокировать» — по-прежнему отказ
+    with NetNS("amz") as ip:
+        lo = ip.link_lookup(ifname="lo")[0]
+        ip.addr("add", index=lo, address="203.0.113.5", prefixlen=32)
+    nft("amz", "table ip dk {\n chain pre {\n  type nat hook prerouting priority dstnat; policy accept;\n"
+               "  ip daddr 203.0.113.5 tcp dport 8080 dnat to 172.20.0.1:80\n }\n}\n")
+    for how, dock in (("закрыты", {"nets": ["172.20.0.0/24"], "dns": []}),
+                      ("видны (галочка)", {"nets": ["172.20.0.0/24"], "dns": [], "open": True})):
+        panel_apply({"rules": [], "default": 1}, {}, docker=dock)
+        pub = go("203.0.113.5", 8080)
+        res.append(check(f"сети Docker {how}: клиент через выход — опубликованный порт на адресе сервера открыт ({pub})",
+                         pub.startswith("DIRECT")))
+    panel_apply({"rules": [], "default": "block"}, {}, docker={"nets": ["172.20.0.0/24"], "dns": []})
+    blk = go("203.0.113.5", 8080)
+    res.append(check(f"«Блокировать»: опубликованный порт на адресе сервера — отказ ({blk})", blk.startswith("FAIL")))
+    assert sh("amz", "nft", "delete", "table", "ip", "dk").returncode == 0
+    with NetNS("amz") as ip:
+        ip.addr("del", index=lo, address="203.0.113.5", prefixlen=32)
+    return res
+
+
 def panel_dual_stack():
     """Панель слушает «все адреса» одним сокетом IPv6 и отвечает и по IPv4, и по IPv6 (issue #20).
     Здесь, а не в юнит-тестах: юнит-тесты на ветке идут и там, где IPv6 в ядре нет."""
@@ -444,6 +485,7 @@ def main():
                     expect("служебный адрес облака 169.254.169.254 закрыт", "metadata", "FAIL")]
         panel_apply({"rules": [], "default": "direct"}, {})
         results += [expect("всё напрямую: служебный адрес облака всё равно закрыт", "metadata", "FAIL"),
+                    expect("всё напрямую: служебный адрес Azure 168.63.129.16 закрыт (Л1.07)", "azure", "FAIL"),
                     expect("всё напрямую: остальное открыто", "foreign", "DIRECT")]
         panel_apply(g, {})
         panel_apply(g, {"10.8.1.3": {"rules": [], "default": "direct"}})
@@ -505,10 +547,20 @@ def main():
                                        kind, "10.8.1.1", "DNS-PANEL from 10.8.1.2")]
             results += [expect_dns(f"DNS на сервере, {how}: частная сеть — тоже панель", "udp", "192.168.77.1",
                                    "DNS-PANEL from 10.8.1.2")]
+            # Л2.06: шифрованный DNS телефона (DoT, DoQ) — отказ сразу, тогда Android переходит на обычный DNS (53)
+            results += [expect(f"DNS на сервере, {how}: DoT (TCP 853) — отказ", "foreign", "FAIL ConnectionRefused",
+                               port=853),
+                        expect(f"DNS на сервере, {how}: DoQ (UDP 853) — отказ", "foreign", "FAIL ConnectionRefused",
+                               port=853, udp=True),
+                        expect(f"DNS на сервере, {how}: HTTPS (443) — как был", "foreign",
+                               "UP1" if default == 1 else "DIRECT", port=443)]
         panel_apply({"rules": [(["ru"], "direct")], "default": "direct"}, {})
         results += [expect_dns("DNS на сервере выключен: напрямую, как раньше", "udp", "8.8.8.8",
-                               "DNS-INET from 172.20.0.2")]
+                               "DNS-INET from 172.20.0.2"),
+                    expect("DNS на сервере выключен: TCP 853 — как раньше", "foreign", "DIRECT", port=853),
+                    expect("DNS на сервере выключен: UDP 853 — как раньше", "foreign", "DIRECT", port=853, udp=True)]
         results += web_without_handler()
+        results += docker_ports()
         results += dns_fallback()
         # туннель исчез (упал amneziawg-go): маршрут по таблице → unreachable, утечки нет
         panel_apply(g, {})

@@ -81,9 +81,10 @@ class FakeBot(FakeTG):
 
 def bot_setup(tc, **kw):
     tc.tg = FakeBot()
-    p = mock.patch.object(notify, "_post", tc.tg)
-    p.start()
-    tc.addCleanup(p.stop)
+    for name in ("_post", "_post_once"):            # _post_once — getMe «Найти» одним путём (У5)
+        p = mock.patch.object(notify, name, tc.tg)
+        p.start()
+        tc.addCleanup(p.stop)
     tgbot.STATE = os.path.join(tempfile.mkdtemp(), "tgbot.json")
     tc.bot = tgbot.Bot(panel.store, telegram.bot_ops)
     tc.c = cfg(**kw)
@@ -657,7 +658,8 @@ DOCKER = r"""#!/usr/bin/env bash
 echo "docker $*" >> "$DOCKER_LOG"
 case "$1" in
   pull) exit "${PULL_RC:-0}" ;;
-  tag|update|stop|rm|start) exit 0 ;;
+  update|stop) [ -n "${MARK:-}" ] && echo "mark at $1: $(cat "$MARK" 2>/dev/null)" >> "$DOCKER_LOG"; exit 0 ;;
+  tag|rm|start) exit 0 ;;
   rename) exit "${RENAME_RC:-0}" ;;
   run) exit "${RUN_RC:-0}" ;;
   build) exit 0 ;;
@@ -707,8 +709,9 @@ class RefreshOwnServerTest(unittest.TestCase):
             f.write("SERVER_IMAGE=ghcr.io/r-slashslash/awg-router@sha256:" + "a" * 64 + "\n")
         os.makedirs(os.path.join(self.tmp, "data"))
         self.log = os.path.join(self.tmp, "docker.log")
+        self.mark = os.path.join(self.tmp, "data", "port-change.json")
         self.env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "DOCKER_LOG": self.log,
-                    "MOUNT": f"{self.tmp}/awg-server/data"}
+                    "MOUNT": f"{self.tmp}/awg-server/data", "MARK": self.mark}
         self.sh = read("install.sh")
 
     def fn(self, name):
@@ -738,6 +741,11 @@ class RefreshOwnServerTest(unittest.TestCase):
         self.assertIn(f"-v {self.tmp}/awg-server/data:/opt/amnezia/awg", log)
         self.assertRegex(log, r"docker rm -f amnezia-awg2-prev-")
         self.assertIn("AmneziaWG runs on the new image", out)
+        # Л5.07: отметка для панели — до того, как автозапуск выключен и контейнер остановлен (обрыв между остановкой и
+        # переименованием оставил бы сервер выключенным навсегда), и её нет после удачной замены
+        self.assertRegex(log, r'mark at update: \{"old": "amnezia-awg2-prev-\d{8}-\d{6}"\}')
+        self.assertRegex(log, r'mark at stop: \{"old": "amnezia-awg2-prev-\d{8}-\d{6}"\}')
+        self.assertFalse(os.path.exists(self.mark))
 
     def test_same_image_does_nothing(self):
         out, log = self.run_sh(NEW_IMG="sha256:old")
@@ -749,6 +757,8 @@ class RefreshOwnServerTest(unittest.TestCase):
         self.assertIn("the old one is running again", out)
         self.assertRegex(log, r"docker rename amnezia-awg2-prev-\S+ amnezia-awg2")
         self.assertIn("docker start amnezia-awg2", log)
+        self.assertIn('mark at stop: {"old": "amnezia-awg2-prev-', log)
+        self.assertFalse(os.path.exists(self.mark))                       # возврат удался — отметка не нужна
 
     def test_amnezia_app_container_untouched(self):
         out, log = self.run_sh(MOUNT="/opt/amnezia/awg")
@@ -797,45 +807,46 @@ class SshCommandTest(unittest.TestCase):
 
 # ======================================================================== вторая часть 1.22.0: 7, 8, 9, 10, 5
 class DetectSeenChatTest(unittest.TestCase):
-    """«Найти» Chat ID, когда бот уже сам читает сообщения (управление или приглашения клиентов)."""
+    """«Найти» Chat ID, когда бот уже сам читает сообщения (управление или приглашения клиентов). С 1.26.0 (Л6.03) — по
+    коду подтверждения: первое нажатие даёт код, второе берёт только чат, где есть сообщение с ним."""
+
+    def detect(self, token=TOKEN):
+        with mock.patch.object(telegram, "bot", self.bot):
+            return telegram.telegram_detect(Req({"token": token}))
 
     def test_chat_the_bot_saw(self):
         bot_setup(self, clients=True)
-        self.tg.updates = [msg("hi", chat="6006")]
+        cd = self.detect()["code"]
+        self.tg.updates = [msg("вот " + cd, chat="6006")]
         self.bot.poll_once(self.c, timeout=0)
         self.assertEqual(self.bot.last_chat["id"], "6006")
         self.tg.fail["getUpdates"] = notify.NotifyError("Conflict: terminated by other getUpdates request", code=409)
-        with mock.patch.object(telegram, "bot", self.bot):
-            r = telegram.telegram_detect(Req({"token": TOKEN}))
-        self.assertEqual(r["id"], "6006")
-        with mock.patch.object(telegram, "bot", self.bot):                # другой бот — не его чат
-            self.assertIsNotNone(code(lambda: telegram.telegram_detect(Req({"token": "987654321:" + "B" * 35}))))
+        self.assertEqual(self.detect()["id"], "6006")
+        self.assertIn("code", self.detect("987654321:" + "B" * 35))       # другой бот — его код, не этот чат
 
     def test_client_chat_not_found(self):
         """Проверка 1.22.0 (Н1): «Найти» не подставляет чат клиента — ни приглашение «/start <ключ>», ни его
-        кнопки, ни сообщения из привязанного чата. Иначе уведомления, управление и копии с ключами ушли бы ему."""
+        кнопки, ни сообщения из привязанного чата, даже с кодом. Иначе уведомления, управление и копии с ключами ушли бы
+        ему."""
         from tests.test_v19 import button
         panel.engine.reconcile()
         pk = clients.add_user(Req({"name": "find-client"}))["public_key"]
         panel.engine.reconcile()
         tok = next(k for k, v in panel.store.snapshot()["shares"].items() if v["pk"] == pk)
         bot_setup(self, clients=True)
-        self.tg.updates = [msg("hi", chat="1001", uid=1), msg("/start " + tok, chat="7007", uid=2)]
+        cd = self.detect()["code"]
+        self.tg.updates = [msg(cd, chat="1001", uid=1), msg("/start " + tok, chat="7007", uid=2)]
         self.bot.poll_once(self.c, timeout=0)
         self.assertIn("7007", self.bot._st.get("links") or {})               # клиент привязан
-        self.tg.updates = [button("me:r", chat="7007", uid=3), msg("привет", chat="7007", uid=4)]
+        self.tg.updates = [button("me:r", chat="7007", uid=3), msg(cd, chat="7007", uid=4)]
         self.bot.poll_once(self.c, timeout=0)
-        with mock.patch.object(telegram, "bot", self.bot):
-            self.assertEqual(telegram.telegram_detect(Req({"token": TOKEN}))["id"], "1001")
-        self.bot.last_chat["t"] -= telegram.DETECT_SEEN                         # давнее сообщение — не годится
-        with mock.patch.object(telegram, "bot", self.bot):
-            self.assertEqual(code(lambda: telegram.telegram_detect(Req({"token": TOKEN}))), (404, "err.tg_no_chat"))
-        # второй круг проверки: события, которые бот ещё не забрал (не читает сообщения или ждёт после 409), «Найти»
-        # получает от Telegram само — и там последним может быть клиент; берётся только чат, который годится
-        self.tg.updates = [msg("hi", chat="1002", uid=5), msg("привет", chat="7007", uid=6),
+        self.assertEqual(self.detect()["id"], "1001")
+        # второй круг проверки: события, которые бот ещё не забрал, «Найти» получает от Telegram само — и там клиент
+        # с тем же кодом не берётся
+        cd = self.detect()["code"]
+        self.tg.updates = [msg(cd, chat="1002", uid=5), msg(cd, chat="7007", uid=6),
                            button("me:r", chat="8008", uid=7), msg("/start " + tok, chat="9009", uid=8)]
-        with mock.patch.object(telegram, "bot", self.bot):
-            self.assertEqual(telegram.telegram_detect(Req({"token": TOKEN}))["id"], "1002")
+        self.assertEqual(self.detect()["id"], "1002")
 
     def test_chat_of_update(self):
         self.assertEqual(notify.chat_of({"channel_post": {"chat": {"id": -5, "title": "News"}}}),
@@ -1024,8 +1035,10 @@ class ContainerPortTest(unittest.TestCase):
                 seen.append((system._port_mark_get(), mark and os.stat(system._port_mark_path()).st_mode & 0o777))
             with mock.patch.object(system, "_port_mark", rec):
                 err, calls = self.run_change(self.INFO, up=up)
+            # Id прежнего контейнера и его автозапуск — чтобы узнать смену, оборванную до остановки (Л4.07)
             self.assertEqual(seen, [({"old": "amnezia-awg2-old-T", "dir": "/opt/amnezia/awg", "iface": "awg0",
-                                      "conf": "OLD CONF"}, 0o600), ({}, None)], up)
+                                      "conf": "OLD CONF", "id": "abcdef1234567890",
+                                      "policy": {"Name": "always"}}, 0o600), ({}, None)], up)
             self.assertFalse(os.path.exists(system._port_mark_path()), up)
             self.assertEqual(err is None, up)
 
@@ -1393,14 +1406,13 @@ class CountryPresetTest(unittest.TestCase):
         self.assertIn('{ ru: ["ru", "cn", "ir"], zh: ["cn", "ru", "ir"], fa: ["ir", "ru", "cn"] }', ov)
         self.assertIn('api("POST", "country-preset", { cc, apply: true })', ov)
         rt = read("app", "static", "js", "routing.js")
-        self.assertIn('return !S.clients.length || ask(t("cp.dns_confirm"), { from, warn: true });', rt)   # клиенты есть — спросить
         self.assertIn('await api("PUT", "server", { panel_dns: true });', rt)
-        # 1.23.0 (владелец, 2026-11-20): готовые правила страны — только кнопки «Применить для …» (вопрос про DNS на
-        # сервере — до запроса); в окне правила список страны — просто список, правила её доменов он не добавляет
-        self.assertIn("if (!await panelDnsAsk(pseudo, b)) return;", ov)
-        self.assertLess(ov.index("if (!await panelDnsAsk(pseudo, b)) return;"), ov.index('api("POST", "country-preset", { cc, apply: true })'))
+        # 1.26.0 (Л10.03): вопроса о новых конфигах у кнопок нет — DNS на сервере перехватывает и прежние конфиги
+        self.assertNotIn("panelDnsAsk", rt + ov)
+        self.assertNotIn("cp.dns_confirm", read("app", "static", "i18n.js"))
+        # 1.23.0 (владелец, 2026-11-20): готовые правила страны — только кнопки «Применить для …»; в окне правила список
+        # страны — просто список, правила её доменов он не добавляет
         self.assertNotIn("countryPick", rt)
-        self.assertNotIn("panelDnsAsk", read("app", "static", "js", "clients.js"))
         self.assertNotIn("cascade", read("app", "static", "js", "server.js").replace("srv.panel_dns_cascade", ""))
         self.assertIn('"country_presets": countries.view()', read("app", "api", "state.py"))
 
@@ -1716,9 +1728,12 @@ class RecoverRenamedTest(unittest.TestCase):
         from app import system
         for running, mark_old, kept in (("amnezia-awg2", "amnezia-awg2-old-20261119-045800", False),
                                         ("amnezia-awg", "amnezia-awg2-old-20261119-045800", True)):
-            system._port_mark({"old": mark_old, "dir": "/opt/amnezia/awg", "iface": "awg0", "conf": "OLD"})
+            system._port_mark({"old": mark_old, "dir": "/opt/amnezia/awg", "iface": "awg0", "conf": "OLD",
+                               "id": "old-id"})
+            new = {"Id": "new-id", "HostConfig": {"RestartPolicy": {"Name": "always"}}}     # новый контейнер
             with mock.patch.object(config, "AWG_MODE", "container"), mock.patch.object(config, "AWG_CONTAINER", ""), \
                     mock.patch.object(system, "docker_containers", lambda: [running]), \
+                    mock.patch.object(system, "docker_get", lambda p: new), \
                     mock.patch.object(system, "_container_target", lambda n: n):
                 self.assertEqual(system.discover(), running)
             self.assertEqual(bool(system._port_mark_get()), kept, running)

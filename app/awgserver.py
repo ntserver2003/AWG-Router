@@ -69,6 +69,11 @@ class ServerConfError(MsgError, ValueError):
     pass
 
 
+# Пределы меньше 65535: Jc от 127 amneziawg-go не принимает — новые конфиги не подключаются (Л4.05); S1–S4 от ~65 360
+# пакет рукопожатия не помещается в UDP, а S4 = 65535 роняет сервер (Л4.08). 65 000 — всё, что работает сейчас, проходит
+INT_MAX = {"Jc": 126, "S1": 65000, "S2": 65000, "S3": 65000, "S4": 65000}
+
+
 def canon(k: str) -> str:
     return _CANON.get(k.strip().lower(), k.strip())
 
@@ -97,6 +102,43 @@ class Peer:
             if n.version == 4:
                 return str(n.network_address)
         return None
+
+
+def allowed_ips_ok(value: str) -> bool:
+    """AllowedIPs клиента из резервной копии (Л4.02): каждый элемент — правильная сеть, не «весь интернет» (/0, ни IPv4, ни
+    IPv6) и хотя бы один — IPv4 (адрес клиента). Неверное значение клало сервер (VPN ни у кого), а 0.0.0.0/0 у клиента
+    уводил весь трафик самого сервера в туннель к нему (на хосте — ни связи, ни SSH, ни панели). Сети за клиентом
+    (роутер «сайт-к-сайту») можно; строже («только /32 из подсети») отказало бы копиям серверов с такими клиентами."""
+    nets = _allowed_nets(value)
+    # сеть больше /8 за клиентом не бывает (у роутера «сайт-к-сайту» — 10.0.0.0/8, fd00::/8 и меньше): /1–/7 — тот же
+    # «весь интернет» частями (0.0.0.0/1 + 128.0.0.0/1 копируют из конфигов клиентов) или его заметная доля (Т12). Кроме
+    # всей частной сети IPv6 fc00::/7 (её так и пишут у роутера) — это заведомо не интернет (проверка У, У4)
+    return bool(nets) and all(n.prefixlen >= ALLOWED_MIN_PREFIX or (n.version == 6 and n.subnet_of(ULA)) for n in nets) \
+        and any(n.version == 4 for n in nets) and not covers_all(nets)
+
+
+ALLOWED_MIN_PREFIX = 8
+ULA = ipaddress.ip_network("fc00::/7")
+
+
+def _allowed_nets(value: str) -> list:
+    parts = [a for a in re.split(r"[,\s]+", value or "") if a]
+    try:
+        return [ipaddress.ip_network(a, strict=False) for a in parts]
+    except ValueError:
+        return []
+
+
+def covers_all(nets) -> bool:
+    """Сети вместе покрывают весь IPv4 или весь IPv6 (/8 и меньше, но сотнями кусков, или у разных клиентов: сервер
+    на хосте ставит маршруты всех клиентов — его собственный трафик ушёл бы в туннель, Т12)."""
+    return any(any(n.prefixlen == 0 for n in ipaddress.collapse_addresses([x for x in nets if x.version == v]))
+               for v in (4, 6))
+
+
+def peers_cover_all(peers) -> bool:
+    """AllowedIPs всех клиентов вместе — весь интернет (копия: у каждого по отдельности — меньше)."""
+    return covers_all([n for p in peers for n in _allowed_nets(p.allowed_ips)])
 
 
 @dataclass
@@ -356,6 +398,8 @@ def validate_params(p: dict[str, str]) -> dict[str, str]:
             if not (v.isascii() and v.isdigit()) or int(v) > 65535:        # «²» — isdigit(), но не число
                 raise ServerConfError(Msg("srv.bad_int", key=k))
             v = str(int(v))
+            if int(v) > INT_MAX.get(k, 65535):
+                raise ServerConfError(Msg("srv.int_max", key=k, max=INT_MAX[k]))
         elif kind in ("range", "hrange"):
             r = _parse_range(v)
             limit = 2 ** 32 - 1 if kind == "hrange" else 65535
@@ -505,16 +549,39 @@ def amnezia_date() -> str:
     return time.strftime("%a %b %-d %H:%M:%S %Y")
 
 
-def parse_clients_table(raw: str | None) -> list[dict]:
+def _clients_table(raw: str | None) -> tuple[list[dict], bool]:
+    """→ (строки, файл был в порядке). Неожиданный вид (null, число, строка у записи вместо объекта — ручная правка,
+    чужой скрипт, правленая копия) — как битый файл: строки, что можно понять, имена у непонятных пустые. Раньше разбор
+    падал, панель теряла список клиентов, а после перезапуска — и их личные настройки: клиент со своим выходом шёл
+    напрямую с адреса сервера (Л10.07)."""
     if not raw:
-        return []
+        return [], True
     try:
         data = json.loads(raw)
     except ValueError:
-        return []
+        return [], False
     if isinstance(data, dict):  # старый формат
         data = [{"clientId": k, "userData": v} for k, v in data.items()]
-    return [c for c in data if isinstance(c, dict) and c.get("clientId")]
+    if not isinstance(data, list):
+        return [], False
+    rows, ok = [], True
+    for c in data:
+        if not (isinstance(c, dict) and isinstance(c.get("clientId"), str) and c["clientId"]):
+            ok = False
+            continue
+        if not isinstance(c.get("userData", {}), dict):
+            c, ok = {**c, "userData": {}}, False
+        rows.append(c)
+    return rows, ok
+
+
+def parse_clients_table(raw: str | None) -> list[dict]:
+    return _clients_table(raw)[0]
+
+
+def clients_table_odd(raw: str | None) -> bool:
+    """Файл есть, но панель поняла его не целиком: перед перезаписью его копия кладётся рядом (Л4.10)."""
+    return not _clients_table(raw)[1]
 
 
 def render_clients_table(rows: list[dict]) -> str:
@@ -546,6 +613,17 @@ def new_server(priv: str, port: int, subnet: str, params: dict[str, str], wan_ma
 HOOK_KEYS = ("PreUp", "PostUp", "PreDown", "PostDown")
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*\Z")
 PEER_EXTRA = {"Endpoint", "PersistentKeepalive"}     # что ещё бывает у клиента в конфиге сервера
+
+
+def drop_save_config(sc: "ServerConf") -> bool:
+    """SaveConfig = true (так ставят многие руководства) на хосте: awg-quick при каждой остановке переписывает файл тем,
+    что работает в интерфейсе, — пропадали выключенные клиенты (они только в файле), I1–I5 (комментарии) и смена порта и
+    параметров (Л4.01). Конфиг хранит панель: строка убирается. → убрана ли."""
+    if not isinstance(getattr(sc, "iface", None), list) or \
+            not any(k == "SaveConfig" and v.strip().lower() == "true" for k, v in sc.iface):
+        return False
+    sc.iface = [(k, v) for k, v in sc.iface if k != "SaveConfig"]
+    return True
 
 
 def foreign_ok(text: str, sc: ServerConf) -> bool:
@@ -597,6 +675,54 @@ def retarget_nat(sc: ServerConf, old_cidr: str, new_cidr: str) -> bool:
             sc.set(k, v.replace(f"-s {old_cidr} ", f"-s {new_cidr} "))
             hit = True
     return hit
+
+
+def _shell_parts(text: str) -> list[str]:
+    """Команды строки оболочки: по «;», «&&», «||» и переводу строки — вне кавычек и вне $( … ) (awk '{…; exit}' внутри
+    подстановки адреса WAN — не граница)."""
+    out, cur, q, depth, i = [], [], "", 0, 0
+    while i < len(text):
+        c = text[i]
+        if q:
+            if c == q:
+                q = ""
+        elif c in "'\"":
+            q = c
+        elif text.startswith("$(", i):
+            depth += 1
+            cur.append("$(")
+            i += 2
+            continue
+        elif c == ")" and depth:
+            depth -= 1
+        elif depth == 0 and (c in ";\n" or text.startswith("&&", i) or text.startswith("||", i)):
+            out.append("".join(cur).strip())
+            cur = []
+            i += 2 if c in "&|" else 1
+            continue
+        cur.append(c)
+        i += 1
+    out.append("".join(cur).strip())
+    return [x for x in out if x]
+
+
+_HOOK_ADD = re.compile(r"^((?:\S*/)?ip6?tables\s(?:.*?\s)?)(-A|--append|-I|--insert)(\s+\S+)(\s+\d+)?(?=\s)")
+
+
+def hook_rules(sc: "ServerConf", iface: str) -> list[tuple[str, str]]:
+    """Правила iptables и ip6tables из PostUp сервера на хосте (NAT «Напрямую», пересылка) → [(добавить, проверить)] — команды
+    оболочки, как их выполняет awg-quick (в NAT панели адрес WAN — подстановкой). Их ставит только awg-quick up, и после
+    сброса всех правил на хосте (служба nftables, `nft flush ruleset`) «Напрямую» не работало, пока сервер не
+    перезапустят (Л1.05). Только iptables/ip6tables с -A или -I; проверка — та же команда с -C."""
+    out = []
+    # все строки PostUp по порядку, как их выполняет awg-quick: wireguard-install и руководства пишут каждую команду своей
+    # строкой, и NAT обычно не в первой (Т5); ServerConf.get дал бы только первую
+    up = " ; ".join(v for k, v in sc.iface if k == "PostUp")
+    for part in _shell_parts(up.replace("%i", iface)):
+        m = _HOOK_ADD.match(part)
+        if m:
+            out.append((part, part[:m.start(2)] + "-C" + m.group(3) + part[m.end():]))
+    return out
 
 
 def drop_nat_cmd(cidr: str) -> str:

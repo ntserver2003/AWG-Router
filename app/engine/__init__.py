@@ -17,12 +17,11 @@ import ipaddress
 import json
 import logging
 import os
-import signal
 import subprocess
 import threading
 import time
 
-from .. import awgconf, balance, config, domains, hostnet, limits, lists, nftgen, system
+from .. import awgconf, awgserver, balance, config, domains, hostnet, limits, lists, nftgen, system
 from ..i18n import Msg, msg_of
 from ..store import TEXT_KINDS, Store
 from ..traffic import Traffic
@@ -146,6 +145,8 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
         self._dns_retry = 0.0
         self._socks_res: dict[str, dict] = {}   # uid → результат последней проверки прокси
         self._socks_busy: set[str] = set()
+        self._beyond_res: dict[str, dict] = {}  # uid → неудач подряд у проверки за туннелем выхода AWG (Л3.11)
+        self._beyond_busy: set[str] = set()
         self._rr_busy: set[str] = set()          # выходы, у которых сейчас заново разбирается имя
         self._up_fail: dict[str, dict] = {}     # uid → {"n", "next", "sig", "err"}: неудачные запуски
         self.balancer = balance.Balancer()      # скорости выходов и распределение клиентов
@@ -196,6 +197,7 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
             t = self.target
             if (t is not None and t.kind == "container" and name == t.name) or name.startswith("amnezia-awg"):
                 self.wake.set()
+            self.docker_started()           # сети Docker сервера (Т8)
         pause = 5
         while not self.stop_ev.is_set():
             t0 = time.time()
@@ -409,6 +411,26 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
                     s["alert"] = False
                     self.event("info", Msg(f"ev.{kind}_ok", pct=round(v)))
 
+    def _host_nat_back(self, t) -> None:
+        """Сброс правил на хосте стёр и NAT сервера AWG из его PostUp (iptables-nft): «Напрямую» не работало у всех
+        клиентов, пока сервер не перезапустят (Л1.05). Чего нет — поставить заново (проверка `-C`, затем как в PostUp)."""
+        try:
+            rules = awgserver.hook_rules(awgserver.parse(t.read_file(t.conf_path) or ""), t.iface)
+            if not rules:
+                return
+            # оболочка, как у awg-quick (адрес WAN в NAT панели — подстановкой); строки — из PostUp, который она и так
+            # выполняет от root при каждом запуске (из копии PostUp не берётся: safe_hooks)
+            # pipefail: у `iptables -C … | logger` ответ — от logger (всегда 0), и правило казалось «уже стоит» (Т5)
+            script = "set -o pipefail\n" + "\n".join(
+                f"if ! {{ {chk} ; }} >/dev/null 2>&1; then {{ {add} ; }} >/dev/null 2>&1 && echo AWGR_BACK; fi"
+                for add, chk in rules)
+            back = t.native(["bash", "-c", script], check=False, timeout=30).stdout.count("AWGR_BACK")
+        except Exception:  # noqa: BLE001
+            log.exception("host NAT after a flush")
+            return
+        if back:
+            self.event("warn", Msg("ev.host_nat_back", n=back))
+
     def reconcile(self) -> None:
         try:
             self._watch_resources()
@@ -421,6 +443,8 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
                 t = self._fake if config.DRY_RUN else system.discover()
                 while system.recovered:     # прерванная смена порта или обновление: контейнер вернули (system.py)
                     self.event("warn", Msg("ev.container_recovered", name=system.recovered.pop(0)))
+                while system.undone:        # смена порта оборвалась до остановки: прежний конфиг и автозапуск
+                    self.event("warn", Msg("ev.port_change_undone", name=system.undone.pop(0)))
             except Exception as e:  # noqa: BLE001
                 if self.target is not None:
                     self.event("error", Msg("ev.target_lost", error=msg_of(e)))
@@ -490,11 +514,19 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
                 listed = True
             except Exception as e:  # noqa: BLE001
                 self.event("warn", Msg("ev.clients_failed", error=msg_of(e)))
+                try:
+                    # личные настройки клиентов (свой выход, «Блокировать», сроки и лимиты) — по конфигу сервера, без
+                    # имён: с пустым списком после перезапуска панели клиент со своим выходом шёл бы напрямую (Л10.07)
+                    self.clients = self.srv.list_clients(t, names=False)
+                    listed = True
+                except Exception:  # noqa: BLE001
+                    pass                        # и конфиг не читается — прежний список
             if fresh:
                 # в новой сети сервера правил панели нет: ставим их сразу, как только известны клиенты
                 # (их личные правила), — до учёта трафика, лимитов и запуска туннелей. Сервер в контейнере
                 # приложения AmneziaVPN сам их не ставит, и всё это время клиенты шли бы мимо выходов
                 self._hold_rules(t, st)
+                system.gate_open()          # контейнер приложения запущен панелью: правила в его сети — клиентов пустить (О1)
                 try:
                     self._sync_v6(t)        # IPv6 клиентов — сразу, а не в конце прохода (П11 полной проверки 1.25.0)
                 except Exception:  # noqa: BLE001
@@ -552,6 +584,10 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
                 self.sni_state = {"state": "error", "error": msg_of(e)}
                 sniff = None        # правила по доменам не действуют, по адресам — как обычно
             try:
+                self._sync_dom_table(t, st)     # набор «фильтра по DNS» — раньше DNS на сервере, который в него пишет
+            except Exception:  # noqa: BLE001
+                log.exception("dns filter table")
+            try:
                 self._sync_dns(t, st)
             except Exception as e:  # noqa: BLE001
                 log.exception("dnsproxy")
@@ -568,6 +604,8 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
             h = _sha(text)
             present = t.ns(["nft", "list", "chain", "ip", config.NFT_TABLE, "c_prerouting"],
                            check=False).returncode == 0
+            # таблица стояла на этой цели и пропала — правила на хосте сбросили целиком (служба nftables, чужой скрипт)
+            flushed = not present and bool(self.applied_hash)
             if h != self.applied_hash or not present:
                 path = os.path.join(RUN_DIR, "ruleset.nft")
                 with open(path, "w") as f:
@@ -618,14 +656,21 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
                 self.applied_hash = h
                 self.ruleset = text
                 self.last_apply = time.time()
-                # таблица пересоздана — набор адресов фильтра по DNS пуст: пусть DNS вернёт живые
-                if self.dom_filter_on(st) and self.dns and self.dns.proc.poll() is None:
-                    try:
-                        self.dns.proc.send_signal(signal.SIGUSR1)
-                    except OSError:
-                        pass
+                # набор «фильтра по DNS» — в своей таблице и с таблицей панели не пересоздаётся (Л8.09); если правила
+                # сбросили целиком (служба nftables, чужой скрипт), не стало и его — поставить заново, и DNS вернёт живые
+                try:
+                    self._sync_dom_table(t, st, force=not present)
+                except Exception:  # noqa: BLE001
+                    log.exception("dns filter table")
+                # и первый проход после запуска панели: правила могли сбросить, пока её не было (Т6). Только у поднятого
+                # сервера — иначе правило встало бы раньше, чем его поставит сам сервер, и задвоилось бы. «Поднят» — не
+                # «интерфейс есть»: PostUp awg-quick идёт последним, после маршрута на каждого клиента — при загрузке
+                # с сотнями клиентов панель успевала раньше, с ложным «правила сброшены» (У3)
+                if t.kind == "host" and (flushed or (fresh and t.is_up() and not getattr(t, "starting", bool)())):
+                    self._host_nat_back(t)
             self._pol_memo = None
             self._save_hold(t, st)
+            self._app_autostart(t, st)
             self._sync_rules(t)
             try:
                 self._run_drops(t, st)          # ручная смена пути: обрыв соединений, у которых он сменился (1.25.0)
@@ -687,7 +732,15 @@ class Engine(TunnelsMixin, RoutesMixin, SniMixin, DnsMixin, ServerMixin, SpeedMi
             if t:
                 self._clear_shaping(t)
                 self._drop_hold(t)
+                if not config.DRY_RUN:
+                    try:
+                        system.app_autostart_back()     # контейнер приложения AmneziaVPN снова запускается сам (Л10.01)
+                    except Exception:  # noqa: BLE001
+                        log.exception("restart policy back")
+                    system.gate_open(always=True)       # ворота порта контейнера приложения (О1) — не оставлять
                 t.ns(["nft", "delete", "table", "ip", config.NFT_TABLE], check=False)
+                t.ns(["nft", "delete", "table", "ip", nftgen.DOM_TABLE], check=False)   # «фильтр по DNS» (1.26.0)
+                self._dom_key = None
                 t.ns(["nft", "delete", "table", "ip", nftgen.ACCT_TABLE], check=False)
                 t.ns(["nft", "delete", "table", "ip", nftgen.RACCT_TABLE], check=False)   # учёт по правилам (1.24.0)
                 t.ns(["nft", "delete", "table", "ip6", "awgr6"], check=False)      # server.V6_TABLE

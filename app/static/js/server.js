@@ -111,8 +111,12 @@ function viewServer() {
           <label class="field"><span>${esc(t("srv.subnet"))}</span><input type="text" data-field="address" id="s-addr" dir="ltr" value="${esc(SRV.address)}" ${SRV.subnet_locked ? "disabled" : ""}><span class="hint">${esc(t(SRV.subnet_lock === "container" ? "srv.subnet_container_hint" : SRV.subnet_locked ? "srv.subnet_locked_hint" : "srv.subnet_hint"))}</span>${needConfigs("w-addr")}</label>
         </div>
         <div class="row2">
-          <label class="field"><span>MTU</span><input type="number" data-field="client_mtu" id="s-mtu" min="1100" max="1500" value="${SRV.client_mtu}"><span class="hint">${esc(t("srv.mtu_hint"))}</span></label>
-          <label class="field"><span>PersistentKeepalive</span><input type="text" data-field="client_keepalive" id="s-ka" dir="ltr" value="${esc(SRV.client_keepalive)}" placeholder="${esc(t("srv.auto", { v: SRV.keepalive_auto }))}"><span class="hint">${esc(t("srv.ka_hint"))}</span></label>
+          <label class="field"><span>MTU</span><input type="number" data-field="client_mtu" id="s-mtu" min="1100" max="1500" value="${SRV.client_mtu}"><span class="hint">${esc(t("srv.mtu_hint"))}</span>${needConfigs("w-mtu")}</label>
+          <label class="field"><span>PersistentKeepalive</span><input type="text" data-field="client_keepalive" id="s-ka" dir="ltr" value="${esc(SRV.client_keepalive)}" placeholder="${esc(t("srv.auto", { v: SRV.keepalive_auto }))}"><span class="hint">${esc(t("srv.ka_hint"))}</span>${needConfigs("w-ka")}</label>
+        </div>
+        <div class="field">
+          <label class="check"><input type="checkbox" data-field="docker_visible" id="s-dock" ${SRV.docker_visible ? "checked" : ""}><span>${esc(t("srv.docker_visible"))}</span></label>
+          <span class="hint">${esc(t("srv.docker_visible_hint"))}</span>
         </div>
       </div>
     </section>
@@ -364,8 +368,8 @@ function shapingSection() {
     <div class="panel panel-pad">
       ${shapingNotice()}
       <div class="row2">
-        <label class="field"><span>${esc(t("sh.down"))}</span><input type="number" id="sh-down" min="0" step="any" inputmode="decimal" placeholder="${esc(t("cl.no_limit"))}" value="${sh.down || ""}"></label>
-        <label class="field"><span>${esc(t("sh.up"))}</span><input type="number" id="sh-up" min="0" step="any" inputmode="decimal" placeholder="${esc(t("cl.no_limit"))}" value="${sh.up || ""}"></label>
+        <label class="field"><span>${esc(t("sh.down"))}</span><input type="text" id="sh-down" inputmode="decimal" autocomplete="off" placeholder="${esc(t("cl.no_limit"))}" value="${sh.down || ""}"></label>
+        <label class="field"><span>${esc(t("sh.up"))}</span><input type="text" id="sh-up" inputmode="decimal" autocomplete="off" placeholder="${esc(t("cl.no_limit"))}" value="${sh.up || ""}"></label>
       </div>
       <p class="small muted" style="margin-top:-6px">${esc(t("sh.hint"))}</p>
       <button class="btn primary" id="sh-save">${esc(t("btn.save"))}</button>
@@ -414,19 +418,23 @@ function srvBarWarn() {
   if (appMade) out.push(t("srv.confirm_port_app", { n: appMade }));
   return out.concat(srvAddrAsk || []);
 }
-/** оранжевые строки у полей: порт, подсеть, входящий адрес, DNS в конфигах, «DNS на сервере», серверные параметры */
+/** оранжевые строки у полей: порт, подсеть, входящий адрес, DNS в конфигах, «DNS на сервере» (при выключении), MTU,
+    PersistentKeepalive (Л7.01: оба пишутся в конфиг каждого клиента), серверные параметры */
 function srvFieldWarns() {
   const c = srvChanges(), show = (id, on) => { const el = $("#" + id); if (el) el.hidden = !on; };
   const orig = (sel) => { const el = $(sel); return el && el.dataset.orig !== undefined ? el.dataset.orig : null; };
   const list = (v) => (v || "").split(/[\s,]+/).filter(Boolean);
   const pdns = $("#s-pdns").checked, d0 = list(orig("#s-dns")), d1 = list($("#s-dns").value);
-  // с «DNS на сервере» в конфиге — адрес сервера и первый из серверов DNS (users.profile_dns)
-  const dnsMoved = pdns ? d0[0] !== d1[0] : d0.join() !== d1.join();
+  // новые конфиги нужны, только когда «DNS на сервере» выключен или выключается: включённый перехватывает обычный DNS
+  // и прежних конфигов (П5), поэтому ни его включение, ни смена серверов DNS при нём их не требуют (Л10.03)
+  const dnsMoved = !pdns && d0.join() !== d1.join();
   show("w-port", c.portMoved);
   show("w-addr", c.subnet);
   show("w-in", orig("#s-in") !== null && $("#s-in").value !== orig("#s-in"));
   show("w-dns", orig("#s-dns") !== null && dnsMoved);
-  show("w-pdns", pdns !== !!SRV.panel_dns);
+  show("w-pdns", !!SRV.panel_dns && !pdns);
+  show("w-mtu", orig("#s-mtu") !== null && $("#s-mtu").value.trim() !== orig("#s-mtu").trim());
+  show("w-ka", orig("#s-ka") !== null && $("#s-ka").value.trim() !== orig("#s-ka").trim());
   show("w-params", c.serverSide);
 }
 function srvDirty() {
@@ -439,6 +447,7 @@ function srvFieldsDirty() {
   const pdns = $("#s-pdns");
   return (pdns && pdns.checked !== !!SRV.panel_dns) ||
     ($("#s-domf") && $("#s-domf").checked !== !!SRV.dom_filter) ||
+    ($("#s-dock") && $("#s-dock").checked !== !!SRV.docker_visible) ||
     ($("#s-fb") && $("#s-fb").checked !== !!SRV.fallback_dns_on) ||
     ["#s-in", "#s-extra", "#s-out-main", "#s-out", "#s-dns", "#s-pdns-enc", "#s-fb-in", "#s-mtu", "#s-ka", "#s-port", "#s-addr"].some((sel) => {
       const el = $(sel); return el && el.dataset.orig !== undefined && el.value !== el.dataset.orig;
@@ -502,7 +511,7 @@ bind.server = () => {
     const el = $(sel); if (!el) return;
     el.dataset.orig = el.value; el.oninput = showBar; el.onchange = showBar;
   });
-  ["#s-pdns", "#s-domf"].forEach((sel) => { if ($(sel)) $(sel).onchange = showBar; });
+  ["#s-pdns", "#s-domf", "#s-dock"].forEach((sel) => { if ($(sel)) $(sel).onchange = showBar; });
   const fb = $("#s-fb");
   if (fb) fb.onchange = () => { $("#s-fb-in").disabled = !fb.checked; if (fb.checked) $("#s-fb-in").focus(); showBar(); };
 
@@ -555,14 +564,25 @@ bind.server = () => {
     // перезапуск сервера и клиенты из приложения AmneziaVPN — уже в полосе (srvBarWarn): «Сохранить» и есть «да».
     // Адреса (1.25.0): сначала сервер говорит, что переедет и где стоят убранные адреса (confirm: false) — это
     // встаёт в полосу, и второе «Сохранить» сохраняет
-    const body = { client_host: $("#s-in").value, extra_hosts: $("#s-extra").value,
-      out_main: $("#s-out-main").value, out_hosts: $("#s-out").value, confirm: !!srvAddrAsk, client_dns: $("#s-dns").value,
-      panel_dns: $("#s-pdns").checked, dom_filter: $("#s-domf").checked, panel_dns_enc: $("#s-pdns-enc").value,
-      fallback_dns_on: $("#s-fb").checked, fallback_dns: $("#s-fb-in").value,
-      client_mtu: +$("#s-mtu").value, client_keepalive: $("#s-ka").value.trim() };
+    // только изменённое здесь (Л4.06): сохранение из давно открытой вкладки слало все поля и молча возвращало то, что
+    // поменяли на другом устройстве (DNS на сервере, запасной DNS, адреса, порт). Связанные поля — вместе
+    const typed = (sel) => { const el = $(sel); return !!el && el.dataset.orig !== undefined && el.value !== el.dataset.orig; };
+    const flip = (sel, was) => { const el = $(sel); return !!el && el.checked !== !!was; };
+    const body = { confirm: !!srvAddrAsk };
+    if (typed("#s-in") || typed("#s-extra")) Object.assign(body, { client_host: $("#s-in").value, extra_hosts: $("#s-extra").value });
+    if (typed("#s-out-main") || typed("#s-out")) Object.assign(body, { out_main: $("#s-out-main").value, out_hosts: $("#s-out").value });
+    // DNS в конфигах клиентов зависит от «DNS на сервере» (адрес сервера и первый из серверов DNS)
+    if (typed("#s-dns") || typed("#s-pdns-enc") || flip("#s-pdns", SRV.panel_dns))
+      Object.assign(body, { client_dns: $("#s-dns").value, panel_dns: $("#s-pdns").checked, panel_dns_enc: $("#s-pdns-enc").value });
+    if (flip("#s-domf", SRV.dom_filter)) body.dom_filter = $("#s-domf").checked;
+    if (flip("#s-dock", SRV.docker_visible)) body.docker_visible = $("#s-dock").checked;
+    if (typed("#s-fb-in") || flip("#s-fb", SRV.fallback_dns_on))
+      Object.assign(body, { fallback_dns_on: $("#s-fb").checked, fallback_dns: $("#s-fb-in").value });
+    if (typed("#s-mtu")) body.client_mtu = +$("#s-mtu").value;
+    if (typed("#s-ka")) body.client_keepalive = $("#s-ka").value.trim();
     if (Object.keys(changed).length) body.params = changed;
-    body.port = port;
-    if (!SRV.subnet_locked) body.address = addr;
+    if (port !== SRV.port) body.port = port;
+    if (!SRV.subnet_locked && typed("#s-addr")) body.address = addr;
     $("#s-save").disabled = true;
     const edits = srvEdits;
     try {
@@ -579,8 +599,10 @@ bind.server = () => {
       }
       toast(t(r.restarted ? "toast.server_restarted" : "toast.settings_saved"));
       reconnectToast(r);
-      // новый порт или подсеть — тоже новые конфиги у всех клиентов (Endpoint, Address)
-      const moved = port !== SRV.port || (!SRV.subnet_locked && addr !== SRV.address);
+      // новый порт или подсеть — тоже новые конфиги у всех клиентов (Endpoint, Address); MTU и PersistentKeepalive —
+      // в конфиге каждого клиента (Л7.01)
+      const moved = port !== SRV.port || (!SRV.subnet_locked && addr !== SRV.address) ||
+        "client_mtu" in body || "client_keepalive" in body;
       if (r.server_side_changed || r.host_changed || r.dns_changed || moved) toast(t("toast.reimport"));
       SRV = null; srvDraft = null; await refresh(); loadServer();
     } catch (e) { toast(e.message, true); markField(e, $("#main")); $("#s-save").disabled = false; }
@@ -607,7 +629,9 @@ function panelDnsStatus() {
   const n = d.queries != null ? t("srv.panel_dns_stats", { q: d.queries, c: d.cached || 0 }) : "";
   const mode = t("srv.pdns_mode_" + (d.encrypt || "plain"));
   return `<div class="small muted">${esc(t("srv.panel_dns_on", { addr: d.listen }))} · ${esc(mode)}${n ? " · " + esc(n) : ""}</div>`
-    + (d.upstream_error ? `<div class="small warn-text">${esc(t("srv.panel_dns_upfail", { error: d.upstream_error }))}</div>` : "")
+    // ошибка сертификата при DoH/DoT — адрес шифрования не умеет: сказать словами, что выбрать (Л2.05)
+    + (d.upstream_error ? `<div class="small warn-text">${esc(/certificate/i.test(d.upstream_error) && (d.encrypt === "doh" || d.encrypt === "dot")
+      ? t("srv.pdns_cert", { mode: t("srv.pdns_mode_" + d.encrypt) }) : t("srv.panel_dns_upfail", { error: d.upstream_error }))}</div>` : "")
     // серверы DNS не отвечают на пути «Напрямую» (с адреса системы или «Напрямую — адрес»)
     + (d.direct_down ? `<div class="small warn-text">${esc(t("srv.pdns_direct_down"))}</div>` : "");
 }

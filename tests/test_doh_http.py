@@ -17,6 +17,11 @@ import threading
 import time
 import unittest
 
+# как test_api: app.config запоминает то, что увидел первым, — без этих строк модуль, загруженный первым, оставлял
+# панель с /data, без DRY_RUN и со случайным паролем для всех следующих модулей (проверка Л, ч. 9)
+os.environ.setdefault("DATA_DIR", tempfile.mkdtemp())
+os.environ.setdefault("DRY_RUN", "1")
+os.environ.setdefault("PANEL_PASSWORD", "test-password")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from app import dnsaddr, dnsproxy, dohttp  # noqa: E402
 from tests.test_v115 import a_reply, q_msg  # noqa: E402
@@ -121,6 +126,16 @@ class H2Server:
             return
         hdr = {"ok": b"\x88", "404": b"\x8d", "huffman": b"\x48\x82\x10\x01", "table": b"\x3f\xe1\x1f\x88",
                "cut": b"\x48"}.get(mode, b"\x88")
+        if mode == "huge":                          # ответ больше 70000 байт (Л2.12): кусками по 16000
+            data = body + bytes(70001)
+            chunks = [data[i:i + 16000] for i in range(0, len(data), 16000)]
+            s.sendall(dohttp.h2_frame(1, 0x4, sid, b"\x88") + b"".join(
+                dohttp.h2_frame(0, 0x1 if i == len(chunks) - 1 else 0, sid, c) for i, c in enumerate(chunks)))
+            return
+        if mode == "bighead":                       # блок заголовков больше 16384 байт (Л2.12): HEADERS + CONTINUATION
+            s.sendall(dohttp.h2_frame(1, 0, sid, b"\x88" + bytes(16000)) + dohttp.h2_frame(9, 0x4, sid, bytes(500))
+                      + dohttp.h2_frame(0, 0x1, sid, body))
+            return
         if mode == "badpad":                        # паддинг длиннее кадра
             s.sendall(dohttp.h2_frame(1, 0x8 | 0x4, sid, b"\x05\x88") + dohttp.h2_frame(0, 0x1, sid, body))
             return
@@ -413,6 +428,14 @@ class H2Test(unittest.TestCase):
             self.srv.mode = mode
             r = p.ask("e-" + mode + ".site.example")[0]
             self.assertEqual(r[3] & 0xF, dnsproxy.RC_SERVFAIL, mode)         # не ответ — запись не ответила
+        # Л2.12: сбойный сервер не задерживает имена (GOAWAY и сброс потока — отказ сразу, а не по сроку ENC_TIMEOUT) и не
+        # раздувает память (ответ больше 70000 байт и заголовки больше 16384 — отказ)
+        for mode in ("goaway", "reset", "huge", "bighead"):
+            self.srv.mode = mode
+            t0 = time.monotonic()
+            r = p.ask("t-" + mode + ".site.example")[0]
+            self.assertEqual(r[3] & 0xF, dnsproxy.RC_SERVFAIL, mode)
+            self.assertLess(time.monotonic() - t0, dnsproxy.ENC_TIMEOUT / 2, mode)
         self.srv.mode = "cut"                                                   # блок заголовков обрезан: код не узнали,
         self.assertIn(socket.inet_aton("203.0.113.9"), p.ask("cut.site.example")[0])      # ответ DNS проверен сам
         self.srv.mode = "ok"

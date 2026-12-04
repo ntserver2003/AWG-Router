@@ -12,6 +12,7 @@
 #   if AmneziaWG is missing:   AWGR_INSTALL=container|host  AWGR_AWG_PORT=4782 (empty — a random free 4-digit one)
 #   move the Amnezia container's server to the host (same keys, port, clients): AWGR_MODE=host AWGR_MOVE=yes
 #   replace the AmneziaWG server found on the host with a new one (new keys): AWGR_REPLACE=yes
+#     (also a container not made by this script that has no config or doesn't run; without it nothing is changed)
 #   panel port:                AWGR_PORT=4821 (empty — a random free 4-digit one)
 #   panel domain:              AWGR_DOMAIN=panel.example.com (empty — by IP)
 #   panel domain in client configs instead of the IP: AWGR_CLIENT_DOMAIN=yes|no
@@ -30,13 +31,39 @@ curl() { command curl ${AWGR_FROM:+--interface "$AWGR_FROM"} "$@"; }
 
 INSTALL_DIR="${AWGR_DIR:-/opt/awg-router}"
 
+# One installer at a time (1.26.0): two at once (two consoles, or a console during an update from the panel) re-created
+# the same containers, and both could end with "Failed to start" and no panel at all. Taken before anything is
+# downloaded and held to the end — the descriptor goes over exec to the downloaded install.sh (same process, same $$).
+INSTALL_LOCK="${AWGR_LOCK:-/run/awg-router-install.lock}"
+install_lock() {
+  command -v flock >/dev/null 2>&1 || return 0
+  [ "${AWGR_LOCKED:-}" = "$$" ] && return 0
+  { exec 9>>"$INSTALL_LOCK"; } 2>/dev/null || return 0
+  if ! flock -n 9; then
+    sleep 1                                     # the holder writes its number right after taking the lock
+    local pid; pid="$(cat "$INSTALL_LOCK" 2>/dev/null)"
+    # Only a live installer counts: without systemd a daemon an earlier run started (dockerd) can hold the descriptor
+    if [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" != "$$" ] && [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" != "" ] \
+       && [ "$(basename "$(readlink "/proc/$pid/exe")")" = bash ]; then
+      echo "Another AWG Router installer is running on this server (an update from the panel or another console):" >&2
+      echo "nothing was changed. Wait until it ends, then run the same command again." >&2
+      exit 1
+    fi
+    exec 9>&-
+    return 0
+  fi
+  echo "$$" >"$INSTALL_LOCK"
+  export AWGR_LOCKED="$$"
+}
+
 # Downloads the code from GitHub into $1 (settings in .env and data/ are kept).
 # Branch main: the archive attached to the latest release (GitHub counts its downloads), checked
 # against its .sha256. If github.com fails to serve it (in Russia /releases/download/ sometimes
 # answers HTTP 504), the same files come through api.github.com, which redirects straight to the
 # file storage. The branch archive is used only when the repository has no release yet (HTTP 404
 # from github.com): a network error or a bad checksum stops here, so an update never installs
-# unreleased code instead of the version it announced. Another branch or AWGR_SRC_URL: just that.
+# unreleased code instead of the version it announced. Another branch or AWGR_SRC_URL: just that (a release of this
+# project given in AWGR_SRC_URL is checked against its .sha256 too).
 fetch_code() {
   local tmp url sum_url ok=0 code sum assets api_url api_sum_url urls=()
   local accept="Accept: application/octet-stream"
@@ -84,6 +111,28 @@ fetch_code() {
   if [ "$ok" != 1 ]; then
     rm -rf "$tmp"; echo "Could not download ${urls[*]:-https://github.com/$REPO}" >&2; return 1
   fi
+  # AWGR_SRC_URL (a rollback, 1.26.0): a release of this project is checked against the .sha256 next to it, like the
+  # latest one above (releases since 1.10.6 have it). An archive from another address is taken as it is.
+  if [[ "${AWGR_SRC_URL:-}" =~ ^https://github\.com/([^/]+/[^/]+)/releases/download/v[0-9][0-9.]*/awg-router\.tar\.gz$ ]] \
+     && [ "${BASH_REMATCH[1],,}" = "${REPO,,}" ]; then
+    sum=$(curl -fsSL --retry 3 --max-time 60 "$AWGR_SRC_URL.sha256" 2>/dev/null | awk '{print $1; exit}')
+    if [ -z "$sum" ] || ! echo "$sum  $tmp/src.tgz" | sha256sum -c --status 2>/dev/null; then
+      rm -rf "$tmp"
+      echo "The archive failed its check against $AWGR_SRC_URL.sha256 (or that file did not download). Nothing was changed; try again later." >&2
+      return 1
+    fi
+  fi
+  # Installers before 1.25.0 update Docker Compose and buildx to the latest versions from GitHub on every run — not
+  # pinned and not checked by this project. Said before anything changes; on a terminal there is time to cancel.
+  if [ -n "${AWGR_SRC_URL:-}" ]; then
+    local v
+    v=$(tar -xzOf "$tmp/src.tgz" --wildcards '*/app/version.py' 2>/dev/null | sed -n 's/^VERSION = "\([0-9.]*\)".*/\1/p' | head -1)
+    if [ -n "$v" ] && [ "$v" != 1.25.0 ] && [ "$(printf '%s\n1.25.0\n' "$v" | sort -V | head -1)" = "$v" ]; then
+      echo "Warning: the installer of AWG Router $v updates Docker Compose and buildx on this server to the latest versions"
+      echo "from GitHub, which this project has not checked (since 1.25.0 they are pinned and checked)."
+      if [ -t 1 ]; then echo "Nothing has been changed yet: press Ctrl+C within 15 seconds to cancel."; sleep 15; fi
+    fi
+  fi
   # IMAGES of an earlier release must not outlive it: a branch archive has none, so it is built here
   mkdir -p "$1" && rm -f "$1/IMAGES" && tar -xzf "$tmp/src.tgz" --strip-components=1 -C "$1"
   local rc=$?; rm -rf "$tmp"; return $rc
@@ -100,6 +149,20 @@ rollback_note() {
   echo "and the old one is running again, that is expected: the server keeps working in its current container."
 }
 
+# The AmneziaVPN app's container: since 1.26.0 the panel turns off its Docker restart policy and starts it itself, after
+# its own rules (a container that came up first after a reboot let clients past the exits). Without the panel (uninstall)
+# or with an older one (rollback) nobody would start it after a reboot: its own policy goes back ($1 — the panel's folder).
+app_autostart_back() {
+  local f="$1/data/app-autostart.json" n p
+  [ -f "$f" ] && command -v docker >/dev/null 2>&1 || return 0
+  grep -o '"[A-Za-z0-9_.-]*": *"[a-z-]*\(:[0-9]*\)\?"' "$f" | tr -d '" ' | while IFS=: read -r n p c; do
+    [ -n "$n" ] && [ -n "$p" ] || continue
+    docker update --restart="$p${c:+:$c}" "$n" >/dev/null 2>&1 \
+      && echo "AmneziaWG container $n starts on its own again (restart policy: $p)"
+  done
+  rm -f "$f"
+}
+
 # Started from a pipe (curl | bash) or without the rest of the files — fetch them first.
 {
   _src="${BASH_SOURCE[0]:-}"
@@ -109,6 +172,7 @@ rollback_note() {
   for a in "$@"; do [ "$a" = "--update" ] && _update=1; done
   if [ -z "$_here" ] || [ ! -f "$_here/docker-compose.yml" ] || [ "$_update" = 1 ]; then
     [ "$(id -u)" = 0 ] || { echo "Run as root: sudo -i, then the same command again" >&2; exit 1; }
+    case " $* " in *" --info "*) ;; *) install_lock ;; esac
     for b in curl tar; do
       command -v "$b" >/dev/null || { apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq "$b" >/dev/null 2>&1; }
     done
@@ -116,7 +180,17 @@ rollback_note() {
     [ -f "$_target/docker-compose.yml" ] || _target="$INSTALL_DIR"
     echo "Downloading AWG Router from github.com/$REPO into $_target …"
     fetch_code "$_target" || exit 1
-    [ "$_update" = 1 ] && rollback_note "$_target"
+    if [ "$_update" = 1 ]; then
+      rollback_note "$_target"
+      # a release before 1.26.0 does not start the app's container itself
+      _v="$(sed -n 's/^VERSION = "\([0-9.]*\)".*/\1/p' "$_target/app/version.py" 2>/dev/null | head -1)"
+      if [ -n "$_v" ] && [ "$(printf '%s\n1.26.0\n' "$_v" | sort -V | head -1)" = "$_v" ] && [ "$_v" != 1.26.0 ]; then
+        # the running panel leaves the policy alone while this mark is fresh (the older installer writes it again); it
+        # checks the mark and turns the policy off under this lock, so a pass that looked just before the mark ends first
+        mkdir -p "$_target/data" && { flock -w 30 8 2>/dev/null; date +%s > "$_target/data/installing"; } 8>>"$_target/data/autostart.lock"
+        app_autostart_back "$_target"
+      fi
+    fi
     _args=()
     for a in "$@"; do [ "$a" = "--update" ] || _args+=("$a"); done
     # curl | bash: read the rest of this script off the pipe first, or curl ends the install with
@@ -153,7 +227,8 @@ ok()   { printf '  %s✓%s %s\n' "$G" "$N" "$1"; }
 warn() { printf '  %s!%s %s\n' "$Y" "$N" "$1"; }
 die()  { printf '\n%s✗ %s%s\n' "$R" "$1" "$N"; exit 1; }
 
-envget() { [ -f "$ENV_FILE" ] && grep -E "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2- || true; }
+# 2>/dev/null: not as root .env is unreadable (0600) — "awg-router info" then says "Run as root" without a grep error first
+envget() { [ -f "$ENV_FILE" ] && grep -E "^$1=" "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- || true; }
 SNI_PORT="$(envget SNI_PROXY_PORT)"   # where the panel's handler for domain rules listens (10443 unless set)
 
 # Reads an answer from the terminal; without a terminal returns the default.
@@ -379,7 +454,7 @@ amnezia_ppa_debian() {
   tmp=$(mktemp -d)
   if ! curl -fsS --max-time 30 "https://keyserver.ubuntu.com/pks/lookup?op=get&options=mr&search=0x$fp" -o "$tmp/key.asc" \
      || ! gpg --batch --quiet --dearmor -o "$tmp/key.gpg" "$tmp/key.asc" \
-     || ! gpg --batch --show-keys --with-colons "$tmp/key.gpg" 2>/dev/null | grep -q "^fpr:::::::::$fp:"; then
+     || ! gpg --batch --show-keys --with-colons "$tmp/key.gpg" 2>/dev/null | grep "^fpr:::::::::$fp:" >/dev/null; then
     rm -rf "$tmp"; return 1
   fi
   install -m 0644 "$tmp/key.gpg" "$key"; rm -rf "$tmp"
@@ -411,7 +486,7 @@ install_kernel() {
   v=$(module_version)
   id=$(. "$OS_RELEASE" 2>/dev/null && echo "${ID:-}")
   [ -n "$v" ] && warn "Module $v is loaded: it is older than $KERNEL_MIN.x and doesn't speak AWG 3.1 — it will be replaced."
-  if command -v mokutil >/dev/null && mokutil --sb-state 2>/dev/null | grep -qi enabled; then
+  if command -v mokutil >/dev/null && mokutil --sb-state 2>/dev/null | grep -i enabled >/dev/null; then
     warn "Secure Boot is on: a module built here won't load unless you enroll a signing key (mokutil)."
   fi
   echo "  The module is built for kernel $(uname -r) from the Amnezia PPA; this takes a few minutes."
@@ -480,6 +555,7 @@ if [ "$INFO_ONLY" = 1 ] && [ "$(id -u)" != 0 ] && [ -f "$DIR/.env" ] && [ ! -r "
 fi
 if [ "$INFO_ONLY" = 1 ]; then print_info; exit 0; fi
 [ "$(id -u)" = 0 ] || die "Run as root: sudo -i, then the same command again"
+install_lock
 if [ "$KERNEL_ONLY" = 1 ]; then install_kernel; exit $?; fi
 
 # ------------------------------------------------------------------ the AWG server on the host
@@ -504,7 +580,7 @@ remove_host_runtime() {
 # The AWG server is asked about separately: the one this script put into a container keeps its keys and
 # clients in $SRV_DATA, inside $DIR, so "delete the folder" would silently delete the server as well.
 our_container() { # $1 container: was it made by this script (its config folder is $SRV_DATA)?
-  docker inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' "$1" 2>/dev/null | grep -qx "$SRV_DATA"
+  docker inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' "$1" 2>/dev/null | grep -x "$SRV_DATA" >/dev/null
 }
 uninstall() {
   local amn srv="" A
@@ -522,7 +598,7 @@ uninstall() {
            "Remove it too: all its clients lose the connection"
     [ "$CHOICE" = 2 ] && drop=1
   elif [ -n "$amn" ]; then
-    ok "Container $amn belongs to the AmneziaVPN app and stays (remove it there if needed)"
+    ok "AmneziaWG container $amn was not made by the panel and stays (remove it with docker rm if needed)"
   fi
   # The panel's folder: its settings (.env, data/) and, for the server in our own container, that server's keys
   # (awg-server/data). A kept server of ours still needs it, so then it isn't even offered.
@@ -544,13 +620,16 @@ uninstall() {
   else
     ok "The panel image is gone: an earlier uninstall already took the panel's rules off the server"
   fi
+  app_autostart_back "$DIR"                 # the app's container starts on its own again (the panel did it, 1.26.0)
   # rules the AWG server applies at start until the panel takes over — without the panel they would stay
   rm -f "$SRV_DATA"/awgr-hold-*.nft "$SRV_DATA"/awgr-hold6-*.nft \
     "$(dirname "$HOSTCONF")"/awgr-hold-*.nft "$(dirname "$HOSTCONF")"/awgr-hold6-*.nft 2>/dev/null
   if [ "$drop" = 1 ] && [ "$srv" = container ]; then
     local img; img="$(docker inspect -f '{{.Image}}' "$amn" 2>/dev/null)"
     docker rm -f "$amn" >/dev/null 2>&1 && ok "Container $amn removed"
-    [ -n "$img" ] && docker image rm "$img" >/dev/null 2>&1
+    # -f: a ready image has two names (by digest and the amnezia-awg2 tag), and without -f Docker keeps it. Only our own
+    # container gets here (srv=container), never the AmneziaVPN app's
+    [ -n "$img" ] && docker image rm -f "$img" >/dev/null 2>&1
   elif [ "$drop" = 1 ]; then
     retire_host_server
     remove_host_runtime
@@ -584,10 +663,10 @@ leftovers() {
   [ -f "$MODBLOCK" ] && l+=("the AmneziaWG kernel module is blocked by $MODBLOCK — a module installed by hand won't load until: rm -f $MODBLOCK")
   dpkg -s amneziawg-dkms >/dev/null 2>&1 && l+=("the AmneziaWG kernel module: apt remove amneziawg-dkms && rm -f $MODLOAD")
   [ -f "${PANIC_CONF:-}" ] && l+=("reboot 10 s after a kernel panic (set by the installer): rm -f $PANIC_CONF")
-  ls /etc/apt/sources.list.d/ 2>/dev/null | grep -qi amnezia && l+=("the Amnezia PPA: rm -f /etc/apt/sources.list.d/*amnezia* && apt update")
-  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+  ls /etc/apt/sources.list.d/ 2>/dev/null | grep -i amnezia >/dev/null && l+=("the Amnezia PPA: rm -f /etc/apt/sources.list.d/*amnezia* && apt update")
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep "Status: active" >/dev/null; then
     p="$(envget PANEL_PORT)"
-    [ -n "$p" ] && ufw status 2>/dev/null | grep -qE "^$p/tcp" && l+=("ufw rule for the panel: ufw delete allow $p/tcp (and 80/tcp if nothing else needs it)")
+    [ -n "$p" ] && ufw status 2>/dev/null | grep -E "^$p/tcp" >/dev/null && l+=("ufw rule for the panel: ufw delete allow $p/tcp (and 80/tcp if nothing else needs it)")
   fi
   [ ${#l[@]} -gt 0 ] || return 0
   echo "Left on the server (the AWG server or other programs may still need them):"
@@ -612,7 +691,12 @@ apt_install() {
   apt_update || return 1
   DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq "$@" >>"$APT_LOG" 2>&1
 }
-apt_has() { LC_ALL=C apt-cache policy "$1" 2>/dev/null | grep -q 'Candidate: [0-9]'; }
+# The answer is read whole, not through "| grep -q": apt-cache writes it in several pieces, grep -q left after the
+# Candidate line, apt-cache died of SIGPIPE on the next one and with pipefail the answer was "no" almost every time —
+# ifb and the distro's Compose were never installed (1.19.0–1.25.0).
+apt_has() { # $1 package, $2 start of the version (any by default) → the package has an install candidate
+  [[ "$(LC_ALL=C apt-cache policy "$1" 2>/dev/null)" == *"Candidate: "${2:-[0-9]}* ]]
+}
 ver_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; }   # $1 >= $2
 osr() { ( . /etc/os-release 2>/dev/null; eval "echo \"\${$1:-}\"" ); }       # a field of /etc/os-release
 
@@ -638,7 +722,7 @@ done
 # Cloud kernels (aws, azure, gcp, oracle…) often ship ifb only in linux-modules-extra: install it for
 # the running kernel and, through the flavour's meta package, for the kernels that come later.
 # Without ifb the panel says so and still limits download to clients and upload to exits.
-ifb_ok() { modprobe -nq ifb 2>/dev/null || modinfo ifb >/dev/null 2>&1 || [ -d /sys/module/ifb ]; }
+ifb_ok() { modprobe -nq ifb 2>/dev/null || modinfo ifb >/dev/null 2>&1 || [ -d "${SYS_MODULE:-/sys/module}/ifb" ]; }
 ensure_ifb() {
   ifb_ok && return 0
   local kr flavour pkgs=()
@@ -743,31 +827,57 @@ if [ "$HAVE_DOCKER" = 1 ] && [ ! -f "${HOSTCONF:-/etc/amnezia/amneziawg/awg0.con
     ok "Container $MOVED (a move to the host that was cut off) is ${SRV_NAME:-amnezia-awg2} again and running"
   fi
 fi
+amn_status() { docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null; }
+# A container this installer didn't make (the AmneziaVPN app's) is never set aside without a "yes": its clients' configs
+# hold its keys, and a new server cuts every one of them off. AWGR_REPLACE=yes answers it ahead.
+foreign_yes() { # $1 container, $2 what is wrong with it
+  our_container "$1" && return 0
+  [[ "${AWGR_REPLACE:-}" =~ ^[Yy] ]] && return 0
+  choose "AmneziaWG container $1 (not made by this installer) $2. What should happen?" \
+         "Nothing: change nothing and exit" \
+         "Stop it, keep it under another name and install a new AmneziaWG server: new keys, its clients need new configs"
+  [ "$CHOICE" = 2 ] || die "Container $1 $2: nothing was changed (to replace it with a new server: AWGR_REPLACE=yes)"
+}
 AMN="$(find_amnezia)"
+BROKEN=""
 if [ -z "$AMN" ] && [ "$HAVE_DOCKER" = 1 ]; then   # the container exists but is stopped — start it
   STOPPED="$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^amnezia-awg2?$' | sort -r | head -1)"
   if [ -n "$STOPPED" ]; then
-    docker start "$STOPPED" >/dev/null 2>&1 && sleep 3
+    docker start "$STOPPED" >/dev/null 2>&1
+    for _try in 1 2 3 4 5; do sleep 3; [ "$(amn_status "$STOPPED")" = running ] && break; done
     AMN="$(find_amnezia)"
-    [ -n "$AMN" ] && ok "Container $AMN was stopped — started it"
+    if [ -n "$AMN" ]; then ok "Container $AMN was stopped — started it"
+    else   # doesn't come up (or keeps restarting): a server of this installer is made again from $SRV_DATA below
+      foreign_yes "$STOPPED" "does not start (status: $(amn_status "$STOPPED"); docker logs $STOPPED)"
+    fi
   fi
 fi
 # A container without a config is no server: its folder was deleted (the server installed by this script
 # keeps its config in $SRV_DATA, so removing $DIR removes it). It still holds the UDP port and the name, so
 # it is stopped and kept under another name, and a new server is offered below.
-BROKEN=""
 if [ -n "$AMN" ]; then
-  # 125-127: docker exec itself failed (the daemon or the container hiccuped) — that is not "no config": a new server
-  # with new keys would cut every client off. Ask again; still failing — stop and change nothing
-  for _try in 1 2 3; do
-    docker exec "$AMN" sh -c 'ls /opt/amnezia/awg/*.conf' >/dev/null 2>&1; _rc=$?
-    [ "$_rc" -lt 125 ] && break
-    sleep 2
+  # "No config" is only the answer of the search itself (exit 3): docker exec says 1 for its own errors as well — a
+  # container paused or restarting at this very second ("is paused", "is restarting") was taken for one without a
+  # config, and an update replaced the app's server with a new one, new keys (1.26.0). 125-127: exec itself failed.
+  # Anything but "found" or "not there": wait until the container runs and ask again; still not — stop, change nothing.
+  _rc=""
+  for _try in 1 2 3 4 5; do
+    _st="$(amn_status "$AMN")"
+    if [ "$_st" = running ]; then
+      docker exec "$AMN" sh -c 'ls /opt/amnezia/awg/*.conf >/dev/null 2>&1 || exit 3' >/dev/null 2>&1; _rc=$?
+      { [ "$_rc" = 0 ] || [ "$_rc" = 3 ]; } && break
+    fi
+    sleep 3
   done
-  [ "$_rc" -ge 125 ] && die "Could not look into container $AMN (docker exec failed): nothing was changed, run the same command again"
-  if [ "$_rc" != 0 ]; then
+  if [ "$_rc" = 3 ]; then
+    warn "Container $AMN has no AmneziaWG config in /opt/amnezia/awg (its folder was deleted?): there is no server to manage"
+    foreign_yes "$AMN" "has no AmneziaWG config"
     BROKEN="$AMN"; AMN=""
-    warn "Container $BROKEN has no AmneziaWG config in /opt/amnezia/awg (its folder was deleted?): there is no server to manage"
+  elif [ -z "$_rc" ]; then     # never ran (paused, restarting): only this installer's own server is made again
+    foreign_yes "$AMN" "is not running (status: ${_st:-?})"
+    BROKEN="$AMN"; AMN=""
+  elif [ "$_rc" != 0 ]; then
+    die "Could not look into container $AMN (docker exec failed: $_rc): nothing was changed, run the same command again"
   fi
 fi
 retire_broken() { # stop the empty container and keep it under another name: frees the port and the name
@@ -808,12 +918,12 @@ ask_install() { # AmneziaWG not found: offer to install it
   if [ -z "$how" ]; then
     if [ "${REPLACE_HOST:-0}" = 1 ]; then    # nothing is changed until the answer
       choose "Where should the new AmneziaWG server go?" \
-             "In a Docker container — like AmneziaVPN, the app will see it too (recommended)" \
+             "In a Docker container (recommended)" \
              "Directly on the host — a systemd service" \
              "Cancel: keep the old server and exit"
     else
       choose "AmneziaWG was not found on this server. Install it?" \
-             "Yes, in a Docker container — like AmneziaVPN, the app will see it too (recommended)" \
+             "Yes, in a Docker container (recommended)" \
              "Yes, directly on the host — a systemd service" \
              "No, exit"
     fi
@@ -896,7 +1006,7 @@ case "$INSTALL_AWG" in
   host)      ok "AmneziaWG will be installed on the host, UDP port $AWG_PORT" ;;
   *) if [ -n "$MOVE_FROM" ]; then ok "The AmneziaWG server will move from container $MOVE_FROM to the host"
      elif [ "$AWG_MODE" = host ]; then ok "AmneziaWG server on the host: $HOSTCONF"
-     else ok "Amnezia container: $AMN"; fi ;;
+     else ok "AmneziaWG server in container: $AMN"; fi ;;
 esac
 
 # ------------------------------------------------------------------ panel access
@@ -999,10 +1109,12 @@ cur_domain() {
   echo "$d"
 }
 valid_domain() { [[ "$1" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$ ]]; }
+# a domain in another alphabet (Cyrillic, Chinese…) is refused too: say how to write it
+DOMAIN_EG="for example panel.example.com; a domain in another alphabet — in its punycode form, xn--…"
 PANEL_DOMAIN="$(cur_domain)"; SET_DOMAIN=0
 if [ "$ACCESS" = public ] && [ -n "${AWGR_DOMAIN+x}" ]; then
   PANEL_DOMAIN="$(echo "$AWGR_DOMAIN" | tr 'A-Z' 'a-z')"; PANEL_DOMAIN="${PANEL_DOMAIN%.}"; SET_DOMAIN=1
-  [ -z "$PANEL_DOMAIN" ] || valid_domain "$PANEL_DOMAIN" || die "AWGR_DOMAIN=$AWGR_DOMAIN is not a domain name (for example panel.example.com)"
+  [ -z "$PANEL_DOMAIN" ] || valid_domain "$PANEL_DOMAIN" || die "AWGR_DOMAIN=$AWGR_DOMAIN is not a domain name ($DOMAIN_EG)"
 elif [ "$ACCESS" = public ] && [ "$ASK_DOMAIN" = 1 ]; then
   printf '\n%sPanel domain%s — only if you have one and it points to this server (an A record).\n' "$B" "$N"
   while true; do
@@ -1014,7 +1126,7 @@ elif [ "$ACCESS" = public ] && [ "$ASK_DOMAIN" = 1 ]; then
     d="$(echo "$REPLY" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"; d="${d%.}"
     [ "$d" = ip ] && d=""
     if [ -z "$d" ] || valid_domain "$d"; then PANEL_DOMAIN="$d"; break; fi
-    echo "  Not a domain name, try again (for example panel.example.com)"
+    echo "  Not a domain name, try again ($DOMAIN_EG)"
   done
   SET_DOMAIN=1
 fi
@@ -1087,7 +1199,7 @@ TLS_HOST="${PANEL_DOMAIN:-$PUBLIC_HOST}"
 trap '' HUP
 
 # ------------------------------------------------------------------ firewall
-if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+if command -v ufw >/dev/null && ufw status 2>/dev/null | grep "Status: active" >/dev/null; then
   [ "$ACCESS" = public ] && { ufw allow "$PANEL_PORT/tcp" >/dev/null; ufw allow 80/tcp >/dev/null; }
   [ -n "$AWG_PORT" ] && ufw allow "$AWG_PORT/udp" >/dev/null
   ok "ufw rules added"
@@ -1169,7 +1281,7 @@ if ! docker compose version >/dev/null 2>&1; then
     apt_has "$p" && dc_pkg="$p" && apt_install "$p" && docker compose version >/dev/null 2>&1 && break
   done
   if ! docker compose version >/dev/null 2>&1 \
-     && LC_ALL=C apt-cache policy docker-compose 2>/dev/null | grep -q 'Candidate: 2\.'; then
+     && apt_has docker-compose 2.; then
     dc_pkg=docker-compose; apt_install docker-compose || true
   fi
   if ! docker compose version >/dev/null 2>&1; then          # say why: the issue alone can't tell (#57)
@@ -1313,7 +1425,7 @@ if [ "$INSTALL_AWG" = container ]; then
     build_image "$SRV_NAME" "$DIR/awg-server" "$DIR/data/awg-build.log" \
       || { tail -n 20 "$DIR/data/awg-build.log"; die "Failed to build the AmneziaWG container"; }
   fi
-  if docker ps -a --format '{{.Names}}' | grep -qx "$SRV_NAME"; then
+  if docker ps -a --format '{{.Names}}' | grep -x "$SRV_NAME" >/dev/null; then
     # an old container that would not start may still hold client configs — keep it, just rename
     OLD="$SRV_NAME-old-$(date +%Y%m%d-%H%M%S)"
     docker stop "$SRV_NAME" >/dev/null 2>&1 || true
@@ -1324,7 +1436,7 @@ if [ "$INSTALL_AWG" = container ]; then
   run_server_container >"$DIR/data/awg-run.log" 2>&1 \
     || { cat "$DIR/data/awg-run.log"; die "Failed to start the AmneziaWG container"; }
   sleep 3
-  docker ps --format '{{.Names}}' | grep -qx "$SRV_NAME" \
+  docker ps --format '{{.Names}}' | grep -x "$SRV_NAME" >/dev/null \
     || { docker logs --tail 20 "$SRV_NAME" 2>&1; die "The AmneziaWG container did not start"; }
   ok "AmneziaWG is running: container $SRV_NAME, UDP port $AWG_PORT"
 fi

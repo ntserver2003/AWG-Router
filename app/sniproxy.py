@@ -61,12 +61,46 @@ except ImportError:
 
 SO_MARK = 36
 SO_ORIGINAL_DST = 80
+# Служебные адреса облака (как nftgen.LINK_LOCAL и nftgen.CLOUD_ADDRS: правила их сюда не перенаправляют, Т1) — посредник
+# сам с ними не соединяется: его соединение идёт от имени сервера, а агент Azure открывает WireServer процессам root
+CLOUD_NETS = tuple(ipaddress.ip_network(n) for n in ("169.254.0.0/16", "100.100.100.200/32", "168.63.129.16/32"))
+# Адреса самого сервера в сети посредника (на хосте — его адреса; в контейнере сервера внешний адрес хоста — не его):
+# соединение к ним остаётся на сервере и идёт без выхода. С меткой выхода опубликованный порт Docker (DNAT в выводе)
+# уходил в туннель выхода с адресом контейнера — служба на сервере не открывалась у клиентов через выход (У6)
+OWN_EVERY = 30.0
+_own: dict = {"at": -OWN_EVERY, "ips": frozenset()}
+
+
+def own_addrs(path: str = "/proc/self/net/fib_trie") -> frozenset:
+    """Адреса этой сети (строки «/32 host LOCAL» таблицы маршрутов ядра), раз в OWN_EVERY. Не прочитать — пусто: как
+    раньше, по решению правил."""
+    now = time.monotonic()
+    if now - _own["at"] < OWN_EVERY:
+        return _own["ips"]
+    ips, last = set(), None
+    try:
+        with open(path) as f:
+            for line in f:
+                w = line.split()
+                if len(w) == 2 and w[0] in ("|--", "+--"):
+                    last = w[1]
+                elif last and w[:3] == ["/32", "host", "LOCAL"]:
+                    ips.add(last)
+    except OSError:
+        pass
+    _own.update(at=now, ips=frozenset(ips))
+    return _own["ips"]
+
+
 QUIC_HOLD = 0.1             # с: первый пакет QUIC ждёт продолжения ClientHello (Chrome режет его на 2–3)
 QUIC_FLOWS_MAX = 4096       # соединений QUIC, у которых ClientHello ещё собирается
 QUIC_DONE_TTL = 60.0        # с: решение по соединению (адреса и порты) помнится для его повторных первых пакетов
 QUIC_DONE_MAX = 16384
 PEEK_TIMEOUT = 3.0          # сколько ждём первых данных клиента (ClientHello / запрос HTTP)
 PEEK_MAX = 64 * 1024
+# записей TLS без полного ClientHello: больше — соединение закрывается как недочитанное (Л2.03). Браузеры шлют ClientHello
+# одной записью, программы обхода DPI — двумя-тремя; тысячи крошечных записей заставляли разбирать всё заново после каждой
+TLS_RECORDS_MAX = 64
 CONNECT_TIMEOUT = 10.0
 BUF = 256 * 1024
 # splice без блокировки (ожидание готовности сокета остаётся за циклом событий); MOVE просит ядро
@@ -81,10 +115,15 @@ QUIC_ERR_LOG_EVERY = 60     # ошибка разбора QUIC в журнал �
 
 
 # --------------------------------------------------------------- разбор имени
+class Fragmented(ValueError):
+    """ClientHello режут на слишком много записей (TLS_RECORDS_MAX): закрыть как недочитанное, не «имени нет»."""
+
+
 def tls_sni(data: bytes) -> str | None | bool:
-    """Имя из TLS ClientHello. None — это не TLS или имени нет; False — данных пока мало."""
-    hs = b""
-    off = 0
+    """Имя из TLS ClientHello. None — это не TLS или имени нет; False — данных пока мало; Fragmented — записей больше
+    TLS_RECORDS_MAX, а ClientHello всё не целый."""
+    hs = bytearray()
+    off = n = 0
     while True:
         if len(data) < off + 5:
             return False
@@ -99,14 +138,17 @@ def tls_sni(data: bytes) -> str | None | bool:
             return False
         hs += data[off + 5:off + 5 + rlen]
         off += 5 + rlen
+        n += 1
         if len(hs) >= 4:
             if hs[0] != 0x01:
                 return None
             need = 4 + int.from_bytes(hs[1:4], "big")
             if len(hs) >= need:
-                return _client_hello_sni(hs[4:need])
+                return _client_hello_sni(bytes(hs[4:need]))
             if need > PEEK_MAX:
                 return None
+        if n >= TLS_RECORDS_MAX:
+            raise Fragmented(f"{n} records")
 
 
 def _client_hello_sni(b: bytes) -> str | None:
@@ -211,7 +253,10 @@ async def peek_name(sock: socket.socket, dport: int) -> tuple[bytes, str | None]
         if not chunk:
             break
         data += chunk
-        name = name_of(data, dport)
+        try:
+            name = name_of(data, dport)
+        except Fragmented:
+            return data, False  # как недочитанное: закрыть, а не «имени нет» (сайт из списка ушёл бы по адресам)
     if name is False and data:
         return data, False      # начало ClientHello или запроса HTTP есть, а имени так и нет (связь оборвалась)
     return data, name or None
@@ -934,6 +979,9 @@ class Sniffer:
                 # с собой, и так по кругу, пока не кончатся дескрипторы.
                 self.stats["direct"] = self.stats.get("direct", 0) + 1
                 return
+            if any(ipaddress.ip_address(dip) in n for n in CLOUD_NETS):
+                self.stats["cloud"] = self.stats.get("cloud", 0) + 1
+                return
             self.stats["conns"] += 1
             self.stats["active"] += 1
             counted = True
@@ -951,6 +999,8 @@ class Sniffer:
                 self.stats["by_list"][lid] = self.stats["by_list"].get(lid, 0) + 1
             if to.get("block"):
                 return
+            if (to.get("socks") or to.get("mark")) and dip in own_addrs():
+                to = {**to, "socks": None, "mark": 0}           # сам этот сервер — без выхода (У6)
             no_delay(sock)
             keepalive(sock)
             if lid:
@@ -1081,6 +1131,14 @@ class Sniffer:
     async def serve(self) -> None:
         loop = asyncio.get_running_loop()
         host, port = self.cfg["listen"], int(self.cfg.get("port") or 10443)
+        # обработчики — до listen: SIGTERM в первые миллисекунды после того, как порт открылся, иначе убивал процесс
+        # сразу, без restore() в main (Л10.02); SIGHUP до них ловит main (EARLY_HUP)
+        loop.add_signal_handler(signal.SIGHUP, self.on_hup)
+        loop.add_signal_handler(signal.SIGTERM, loop.stop)
+        if EARLY_HUP:
+            # SIGHUP пришёл, пока разбирались списки (main): настройки могли смениться — перечитать
+            EARLY_HUP.clear()
+            self.on_hup()
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((host, port))
@@ -1088,12 +1146,6 @@ class Sniffer:
         listener.setblocking(False)
         accepting = asyncio.ensure_future(self.accept_loop(listener))
         accepting.add_done_callback(self.accept_stopped)
-        loop.add_signal_handler(signal.SIGHUP, self.on_hup)
-        loop.add_signal_handler(signal.SIGTERM, loop.stop)
-        if EARLY_HUP:
-            # SIGHUP пришёл, пока разбирались списки (main): настройки могли смениться — перечитать
-            EARLY_HUP.clear()
-            self.on_hup()
         log(f"listening on {host}:{port}, {len(self.lists)} domain lists")
         self.open_queue()
         asyncio.ensure_future(self.share_loop())

@@ -11,6 +11,7 @@ import ipaddress
 import logging
 import re
 import secrets
+import subprocess
 import time
 
 from . import awgserver, config, cps, dnsaddr, dohttp, hostnet, srcaddr, system
@@ -97,11 +98,20 @@ def check_flag(v) -> bool:
 
 
 def check_public_host(v) -> str:
-    """Внешний адрес сервера (адрес панели, сертификата и клиентов): IPv4, IPv6 (можно в []) или домен; "" — нет."""
+    """Внешний адрес сервера (адрес панели, сертификата и клиентов): IPv4, IPv6 (можно в []) или домен; "" — нет.
+    Та же проверка вида, что у дополнительных адресов (Л4.04): раньше проверялся только набор знаков, и «1.2.3.4:51820»,
+    «a:b», «-» сохранялись — а такой адрес можно выбрать клиенту, и его конфиг не подключится. Сохранённые значения не
+    перепроверяются."""
     h = str(v or "").strip()
-    if h and not re.fullmatch(r"[A-Za-z0-9.\-:\[\]]{1,253}", h):
-        raise UserError(Msg("srv.bad_host"))
-    return h.strip("[]")
+    if not h:
+        return ""
+    h = h.strip("[]")
+    try:
+        return str(ipaddress.ip_address(h.replace("%", " ")))     # без зоны IPv6: в ней ipaddress пропускает любой текст
+    except ValueError:
+        if not _HOSTNAME.fullmatch(h):
+            raise UserError(Msg("srv.bad_host")) from None
+    return h
 
 
 def check_client_dns(value, old_v6: bool = False) -> list[str]:
@@ -203,11 +213,13 @@ class ServerManager:
             raise UserError(Msg("srv.no_server"))
         return t
 
-    def load(self, t: system.Target) -> tuple[ServerConf, list[dict]]:
+    def load(self, t: system.Target, names: bool = True) -> tuple[ServerConf, list[dict]]:
+        """names=False — без clientsTable (личные настройки клиентов, когда имена прочитать не удалось, Л10.07)."""
         text = t.read_file(t.conf_path)
         if text is None:
             raise UserError(Msg("srv.no_server"))
-        return awgserver.parse(text), awgserver.parse_clients_table(t.read_file(t.clients_table_path))
+        rows = awgserver.parse_clients_table(t.read_file(t.clients_table_path)) if names else []
+        return awgserver.parse(text), rows
 
     def server_pub(self, sc: ServerConf) -> str:
         priv = sc.get("PrivateKey")
@@ -259,9 +271,9 @@ class ServerManager:
             keepalive=s.get("client_keepalive") or awgserver.default_keepalive(params),
         )
 
-    def list_clients(self, t: system.Target) -> list[dict]:
-        """Клиенты для движка и интерфейса: конфиг + clientsTable + живые данные."""
-        sc, rows = self.load(t)
+    def list_clients(self, t: system.Target, names: bool = True) -> list[dict]:
+        """Клиенты для движка и интерфейса: конфиг + clientsTable + живые данные. names=False — без clientsTable."""
+        sc, rows = self.load(t, names)
         names = {r["clientId"]: r.get("userData") or {} for r in rows}
         try:
             live = t.dump()
@@ -286,21 +298,56 @@ class ServerManager:
         """port — (прежний, новый) при смене порта: контейнер для него пересоздаётся (Target.change_port)."""
         old_conf = t.read_file(t.conf_path)
         old_rows = t.read_file(t.clients_table_path) if rows is not None else None
+        if rows is not None and awgserver.clients_table_odd(old_rows):
+            # файл имён не разбирался целиком (оборвана запись, ручная правка): переписали бы тем, что поняли, и имена
+            # прежних клиентов пропали бы и в панели, и в приложении AmneziaVPN — сначала копия рядом (Л4.10)
+            keep = f"{t.clients_table_path}.broken-{time.strftime('%Y%m%d-%H%M%S')}"
+            t.write_file(keep, old_rows, 0o600)
+            self.e.event("warn", Msg("ev.clients_table_kept", file=keep))
+        if t.kind == "host" and awgserver.drop_save_config(sc):
+            self.e.event("warn", Msg("ev.saveconfig_off"))
         t.write_file(t.conf_path, sc.render())
         if rows is not None:
             t.write_file(t.clients_table_path, awgserver.render_clients_table(rows), 0o644)
         if port:
             try:
                 t.change_port(port[0], port[1], old_conf)
-            except system.SysError:
+            except system.SysError as e:
                 if t.kind != "container":           # контейнер сам вернул прежний конфиг вместе с собой
                     self._put_back(t, old_conf, None)
                     t.restart()
+                if getattr(e.msg, "key", None) == "srv.port_mark":     # отметку не записать — смены не было (Л0.01)
+                    raise UserError(e.msg) from None
                 raise UserError(Msg("srv.port_failed", port=port[1])) from None
+            if isinstance(t, system.HostTarget):
+                # в ufw — только после удачной смены: порт, занятый другой программой, оставался открытым в ufw, и та
+                # программа становилась видна из интернета (Л10.06). Прежний порт не закрываем: установщик открывает его
+                # без пометки, и закрыть можно чужое правило
+                system.open_firewall_udp(t, port[1])
             self.e.trigger()
             return
         if restart:
-            t.restart()
+            try:
+                t.restart()
+                up = getattr(t, "stays_up", lambda: True)()
+            except (system.SysError, subprocess.TimeoutExpired, OSError) as e:
+                # на хосте отказ `systemctl restart` (awg-quick up не принял значение сразу) — исключение, а не
+                # «поднялся и упал»: без этой ветки прежние настройки не возвращались, VPN лежал у всех (Т9)
+                if old_conf is None:
+                    raise
+                log.warning("restart with the new settings: %s", e)
+                up = False
+            if old_conf is not None and not up:
+                # новые настройки сервер не принял (значение, которое AmneziaWG не берёт, Л4.08): прежние обратно, как у
+                # смены порта, — иначе VPN не работал ни у кого, а панель перезапускала сервер по кругу
+                log.warning("the AWG server did not come up with the new settings: the previous config is back")
+                self._put_back(t, old_conf, old_rows)
+                try:
+                    t.restart()
+                except Exception as e:  # noqa: BLE001
+                    log.warning("restart with the previous config: %s", e)
+                self.e.trigger()
+                raise UserError(Msg("srv.restart_failed"))
         else:
             try:
                 t.sync(sc)
@@ -493,6 +540,7 @@ class ServerManager:
             "client_dns": client_dns(s),
             "panel_dns": bool(s.get("panel_dns")),
             "dom_filter": bool(s.get("dom_filter")),
+            "docker_visible": bool(s.get("docker_visible")),      # клиенты видят контейнеры Docker (1.26.0, Л1.08)
             "panel_dns_addr": self._dns_live() or panel_dns_addr(sc),
             "panel_dns_state": self.e.dns_view(),
             "panel_dns_enc": dns_encrypt(s),
@@ -572,7 +620,7 @@ class ServerManager:
                 settings_patch["client_host"] = ch
             if "client_dns" in body:
                 settings_patch["client_dns"] = check_client_dns(body["client_dns"])
-            for k in ("panel_dns", "dom_filter"):
+            for k in ("panel_dns", "dom_filter", "docker_visible"):
                 if k in body:
                     settings_patch[k] = check_flag(body[k])
             if "panel_dns_enc" in body:
@@ -603,8 +651,11 @@ class ServerManager:
                 settings_patch["client_keepalive"] = check_keepalive(body["client_keepalive"])
             # браузер 1.25.0 сначала спрашивает (confirm: false), потом сохраняет (confirm: true); прежний — сохраняет
             # сразу. Спрашивает после проверки полей: ошибка в DNS — у поля, а не после «Да»
-            if body.get("confirm") is False and ("out_hosts" in body or "out_main" in body or "extra_hosts" in body):
-                ask = self._addr_changes(cur, settings_patch)
+            if body.get("confirm") is False:
+                ask = {}
+                if "out_hosts" in body or "out_main" in body or "extra_hosts" in body:
+                    ask.update(self._addr_changes(cur, settings_patch) or {})
+                ask.update(self._dns_enc_ask(cur, settings_patch) or {})
                 if ask:
                     return {"confirm": ask}
             # серверный конфиг
@@ -619,8 +670,10 @@ class ServerManager:
                 if awgserver.server_side_changed(old, sc.params()):
                     restart = True
             raw = body.get("port") or sc.port
-            # 1.5 и true int() молча делал портом 1: только целое число или строка из цифр
-            if isinstance(raw, bool) or not (isinstance(raw, int) or (isinstance(raw, str) and raw.strip().isdigit())):
+            # 1.5 и true int() молча делал портом 1: только целое число или строка из цифр ASCII («²» и «①» — тоже
+            # «цифры» для isdigit, а int() на них падал внутренней ошибкой, Л4.03; как у validate_params)
+            if isinstance(raw, bool) or not (isinstance(raw, int) or (isinstance(raw, str) and raw.strip().isascii()
+                                                                    and raw.strip().isdigit())):
                 raise UserError(Msg("srv.bad_port"))
             port = int(raw)
             new_port = None
@@ -632,8 +685,6 @@ class ServerManager:
                 new_port = (sc.port, port)
                 sc.set("ListenPort", str(port))
                 restart = True
-                if isinstance(t, system.HostTarget):
-                    system.open_firewall_udp(t, port)
             drop_nat = None
             if body.get("address") and not self._same_subnet(body["address"], sc):
                 if sc.peers:
@@ -683,7 +734,10 @@ class ServerManager:
             else:
                 reconnect = False
             host_changed = self.client_host(self.e.store.snapshot()) != host_before
-            dns_changed = profile_dns(self.e.store.snapshot()["settings"], sc, self._dns_live()) != dns_before
+            # новые конфиги нужны, только если после сохранения «DNS на сервере» выключен: включённый перехватывает
+            # обычный DNS и прежних конфигов (П5), какой бы DNS в них ни был (Л10.03)
+            s_now = self.e.store.snapshot()["settings"]
+            dns_changed = profile_dns(s_now, sc, self._dns_live()) != dns_before and not s_now.get("panel_dns")
             changed_conf = sc.render() != (t.read_file(t.conf_path) or "")
             if changed_conf:
                 self._write(t, sc, None, restart=restart, port=new_port)
@@ -714,8 +768,24 @@ class ServerManager:
                 if n is not None:
                     raise UserError(Msg(key, value=a, net=str(n)))
 
+    def _dns_enc_ask(self, st: dict, patch: dict) -> dict | None:
+        """«DNS на сервере» с DoH или DoT, а адрес сервера DNS шифрования не умеет (DNS страны или провайдера: DNSPod,
+        Shecan), но без него отвечает — спросить до сохранения (Л2.05): иначе DNS на сервере не получал ни одного ответа.
+        Вопрос, а не отказ: шифрованный DNS бывает заблокирован, и честный адрес тогда тоже «не отвечает». Спрашивается,
+        только когда что-то из этого меняется (включили, другое шифрование, другие адреса)."""
+        old, new = st["settings"], {**st["settings"], **patch}
+        mode = dns_encrypt(new)
+        if not new.get("panel_dns") or mode not in ("doh", "dot"):
+            return None
+        servers = client_dns(new)
+        if old.get("panel_dns") and dns_encrypt(old) == mode and client_dns(old) == servers:
+            return None
+        bad = [a for a, (enc, plain) in getattr(self.e, "dns_probe", lambda s, m: {})(servers, mode).items()
+               if plain and not enc]
+        return {"dns_enc": bad, "dns_mode": mode} if bad else None
+
     def _addr_changes(self, st: dict, patch: dict) -> dict | None:
-        """Что изменится от новых адресов, — до сохранения (окно «Да / Нет» в браузере): убранный исходящий адрес — где
+        """Что изменится от новых адресов, — до сохранения (вопрос в полосе «Сохранить»): убранный исходящий адрес — где
         он стоял (перейдёт на основной), смена основного — что на нём (переедет на новый), убранный входящий — у каких
         клиентов он в конфиге (им нужен новый конфиг). None — спрашивать не о чем."""
         out = {}

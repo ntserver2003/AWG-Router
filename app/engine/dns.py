@@ -11,7 +11,7 @@ import time
 from .. import config, dnsaddr, domains, nftgen, system
 from ..i18n import Msg
 from ..users import client_dns, dns_encrypt
-from .common import APP_DIR, DNS_PORT, LOG_DIR, RUN_DIR, HelperRT, _sha, _trim_log
+from .common import APP_DIR, DNS_PORT, LOG_DIR, RUN_DIR, HelperRT, _sha, _trim_log, log
 
 DNSPROXY = os.path.join(APP_DIR, "dnsproxy.py")
 DNS_CONF = os.path.join(RUN_DIR, "dns.json")
@@ -101,7 +101,7 @@ class DnsMixin:
         # нет, dnsproxy.py считает клиентом общей политики и разбирал бы имена через её выходы
         return {"lists": {lid: domains.path_for(lid) for lid in lids}, "policies": pols,
                 "clients": dict(client_map),
-                "set": [config.NFT_TABLE, nftgen.DOM_SET] if with_set and pols else None}
+                "set": [nftgen.DOM_TABLE, nftgen.DOM_SET] if with_set and pols else None}
 
     def dns_entries(self, entries, direct: bool = True) -> list[str]:
         """Записи своего или запасного DNS для dnsproxy.py. На пути «напрямую» с адреса системы у имени шифрованного
@@ -152,6 +152,28 @@ class DnsMixin:
         s = st["settings"]
         return self.dns_entries(s.get("fallback_dns")) if s.get("fallback_dns_on") else []
 
+    # адреса, которые в демо «умеют» DoH и DoT (остальные — как DNS провайдера: только без шифрования)
+    DEMO_ENC = {"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112", "77.88.8.8", "77.88.8.1",
+                "94.140.14.14", "94.140.15.15", "223.5.5.5", "223.6.6.6", "208.67.222.222", "208.67.220.220"}
+
+    def dns_probe(self, servers, mode: str) -> dict[str, list[bool]]:
+        """Сохранение «Сервера» (Л2.05): отвечают ли серверы DNS выбранным шифрованием и без него — из сети сервера AWG
+        («напрямую», как их спрашивает DNS на сервере). {адрес: [шифрованием, без]}; проверить нечем — {}."""
+        servers = list(servers)
+        if config.DRY_RUN:
+            return {s: [s in self.DEMO_ENC, True] for s in servers}
+        t = getattr(self, "target", None)
+        if not t or not servers:
+            return {}
+        try:
+            p = t.ns(["python3", DNSPROXY, "--probe"], input=json.dumps({"servers": servers, "mode": mode}),
+                     check=False, timeout=20)
+            got = json.loads(p.stdout or "{}")
+        except Exception as e:  # noqa: BLE001  — не проверилось: сохранять, как раньше
+            log.info("dns probe: %s", e)
+            return {}
+        return {s: [bool(v[0]), bool(v[1])] for s, v in got.items() if isinstance(v, list) and len(v) == 2}
+
     def dns_lookup(self, names, fresh: bool = False) -> dict[str, str]:
         """Адреса имён шифрованного своего и запасного DNS: {имя: IPv4}, не разобранных нет. Из кэша; устаревшие (и все —
         с fresh) разбираются заново, прежний адрес остаётся, если не разобралось. Демо — любое имя (DEVELOPMENT.md)."""
@@ -188,6 +210,32 @@ class DnsMixin:
             return False
         return s.get("pid") == d.proc.pid and time.time() - float(s.get("at") or 0) > 120
 
+    def _sync_dom_table(self, t: system.Target, st: dict, force: bool = False) -> None:
+        """Своя таблица набора «фильтра по DNS» (nftgen.dom_ruleset, Л8.09) — пока фильтр выбран и DNS на сервере
+        включён, и в окне «полчаса перехвата», и пока посредник лежит: записи адресов в набор тогда проходят, и после окна
+        адреса уже на месте (раньше в окне набора не было, каждая запись падала ошибкой в журнал — Л9.10). Ставится раз
+        на цель и интерфейс, заново — когда пересоздаётся таблица панели (force: правила могли сбросить целиком); набор
+        при этом остаётся с адресами. Новый набор (его не было) — dnsproxy.py возвращает живые адреса (SIGUSR1)."""
+        want = self.dom_filter(st)
+        key = (t.key, t.iface) if want else None
+        if key == getattr(self, "_dom_key", None) and not force:
+            return
+        if not want:
+            t.ns(["nft", "delete", "table", "ip", nftgen.DOM_TABLE], check=False)
+            self._dom_key = None
+            return
+        fresh = t.ns(["nft", "list", "set", "ip", nftgen.DOM_TABLE, nftgen.DOM_SET], check=False).returncode != 0
+        path = os.path.join(RUN_DIR, "dom.nft")
+        with open(path, "w") as f:
+            f.write(nftgen.dom_ruleset(t.iface))
+        t.ns(["nft", "-f", path], timeout=30)
+        self._dom_key = key
+        if fresh and self.dns and self.dns.proc.poll() is None:
+            try:
+                self.dns.proc.send_signal(signal.SIGUSR1)
+            except OSError:
+                pass
+
     def _sync_dns(self, t: system.Target, st: dict) -> None:
         """Держит dnsproxy.py запущенным, пока DNS панели включён в настройках."""
         if not st["settings"].get("panel_dns"):
@@ -223,7 +271,9 @@ class DnsMixin:
                "direct_fallback": self.dns_fallback(st),
                "addr_marks": [nftgen.ADDR_LO, nftgen.ADDR_HI],
                # живые адреса «фильтра по DNS» переживают перезапуск и обновление панели (папка данных, З8)
-               "set_file": DNS_SET_FILE}
+               "set_file": DNS_SET_FILE,
+               # запись адресов в набор — через netlink, без программы nft (она читает все списки сетей, Л8.09)
+               "set_nl": True}
         mt = {p: os.path.getmtime(p) if os.path.exists(p) else 0 for p in dom["lists"].values()}
         h = _sha(json.dumps([cfg, mt], sort_keys=True))
         key = f"{t.key}|{listen}"

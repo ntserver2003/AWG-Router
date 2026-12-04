@@ -64,7 +64,7 @@ class WebBlockRulesetTest(unittest.TestCase):
         pol = _chain(txt, "p_global")
         for line in WEB:
             self.assertIn(line, pol)
-        self.assertNotIn("@dom4", txt)
+        self.assertNotIn(nftgen.DOM_MATCH, pol)
 
     def test_strict_still_blocks_everything(self):
         pol = _chain(_gen(sni_wait=True, strict=True), "p_global")
@@ -177,9 +177,9 @@ class WebBlockPlacesTest(unittest.TestCase):
         self.o.reconcile(self.t)                                        # та же цель, адреса нет
         self.assertEqual((self.e._sni_retry, self.e._dns_retry), (0.0, 0.0))
 
-    def test_crash_after_a_no_address_pass_as_before(self):
-        """После прохода без адреса посредник не запустился (упал при запуске) — как раньше, без блока: блок только пока
-        у сервера нет адреса."""
+    def test_crash_after_a_no_address_pass_is_blocked(self):
+        """После прохода без адреса посредник не запустился (упал при запуске) — с 1.26.0 (Л1.09) тоже блок 80/443: не
+        запустившийся посредник — не «упал работающим» (до 1.26.0 здесь был «без блока, как раньше»)."""
         self.e.tunnel_addr = lambda tg: None
         self.o.reconcile(self.t)
         self.assertTrue(self.blocked(self.texts[-1]))
@@ -189,7 +189,7 @@ class WebBlockPlacesTest(unittest.TestCase):
         dead = mock.Mock(pid=4321, poll=lambda: 1)
         with mock.patch.object(sni_mod.subprocess, "Popen", return_value=dead), mock.patch.object(sni_mod, "_trim_log"):
             self.o.reconcile(self.t)
-        self.assertFalse(self.blocked(self.e.ruleset))                 # применённые правила
+        self.assertTrue(self.blocked(self.e.ruleset))                  # применённые правила
         self.assertEqual(getattr(self.e.sni_state.get("error"), "key", None), "sni.start_failed")
 
     def test_hold_file(self):
@@ -206,7 +206,7 @@ class WebBlockPlacesTest(unittest.TestCase):
             self.o.reconcile(self.t)
         texts = [c.args[1] for c in self.t.write_file.call_args_list if c.args[0].endswith("awgr-hold-awg0.nft")]
         self.assertTrue(self.blocked(texts[-1]))
-        self.assertNotIn("@dom4", texts[-1])
+        self.assertNotIn(nftgen.DOM_MATCH, _chain(texts[-1], "p_global"))
 
     def shutdown(self, sni):
         with mock.patch.object(self.e, "_sync_sni", return_value=10443):
@@ -369,8 +369,12 @@ class SetFileTest(unittest.TestCase):
                                                          "198.51.100.12": now - 10}}, f)
         self.assertEqual(list(dnsproxy.Proxy(self.conf).live), [SITE])
         with open(os.path.join(self.d, "dns-set.json"), "w") as f:
-            json.dump({"set": ["other", "dom4"], "live": {SITE: now + 600}}, f)
+            json.dump({"set": ["awgr", "other"], "live": {SITE: now + 600}}, f)
         self.assertEqual(dnsproxy.Proxy(self.conf).live, {})
+        # тот же набор из таблицы панели 1.25 — после обновления на 1.26.0 (своя таблица, Л8.09) адреса возвращаются
+        with open(os.path.join(self.d, "dns-set.json"), "w") as f:
+            json.dump({"set": ["awgr_old", "dom4"], "live": {SITE: now + 600}}, f)
+        self.assertEqual(list(dnsproxy.Proxy(self.conf).live), [SITE])
         with open(os.path.join(self.d, "dns-set.json"), "w") as f:
             f.write("{broken")
         self.assertEqual(dnsproxy.Proxy(self.conf).live, {})
@@ -407,8 +411,10 @@ class SetFileTest(unittest.TestCase):
             asyncio.run(go())
         self.assertIn(SITE, json.loads(_read(path))["live"])
         os.unlink(path)
-        a.save_set(now=True)                    # ничего не изменилось — файл не пишется
+        a.save_set()                            # ничего не изменилось — раз в минуту файл не пишется
         self.assertFalse(os.path.exists(path))
+        a.save_set(now=True)                    # а при остановке — всегда: его время читает следующий запуск (Л2.10)
+        self.assertIn(SITE, json.loads(_read(path))["live"])
 
     def test_engine_passes_the_file_in_the_data_folder(self):
         from app.engine import dns
@@ -585,7 +591,7 @@ class RollbackNoteTest(unittest.TestCase):
 
     def test_called_on_update(self):
         sh = _read(os.path.join(ROOT, "install.sh"))
-        self.assertIn('fetch_code "$_target" || exit 1\n    [ "$_update" = 1 ] && rollback_note "$_target"', sh)
+        self.assertIn('fetch_code "$_target" || exit 1\n    if [ "$_update" = 1 ]; then\n      rollback_note "$_target"', sh)
 
 
 class DomWideTest(unittest.TestCase):
@@ -625,11 +631,18 @@ class DomWideTest(unittest.TestCase):
         pol = _chain(txt, "p_global")
         self.assertIn("10443", txt)                     # посредник есть: правила по доменам действуют
         self.assertNotIn(WEB[0], pol)                  # не блок З2
-        return "@dom4" in txt
+        return nftgen.DOM_MATCH in pol                  # строка политики, а не страховка c_forward
 
-    def restart(self):
-        """Новый процесс панели с тем же состоянием."""
+    def restart(self, at: float = 0.0, set_file: bool = True):
+        """Новый процесс панели с тем же состоянием. set_file — dnsproxy.py прошлого процесса при остановке записал файл
+        адресов набора (время at от начала теста): обычный перезапуск (без него — откат и обратно, Л2.10)."""
         from app import engine
+        from app.engine import dns
+        if set_file:
+            with open(dns.DNS_SET_FILE, "w") as f:
+                f.write('{"set": null, "live": {}}')
+            os.utime(dns.DNS_SET_FILE, (self.now + at, self.now + at))
+            self.addCleanup(lambda: os.path.exists(dns.DNS_SET_FILE) and os.unlink(dns.DNS_SET_FILE))
         e = engine.Engine(self.e.store)
         e.dns_state = {"state": "on"}
         e.tunnel_addr = self.e.tunnel_addr
@@ -719,13 +732,13 @@ class DomWideTest(unittest.TestCase):
         self.narrow()
         self.filter_on()
         self.assertFalse(self.narrow(1))
-        e = self.restart()
+        e = self.restart(60)
         self.assertFalse(self.narrow(60, e))
         self.assertTrue(self.narrow(self.routes.DOM_WIDE_SECS + 5, e))
 
     def test_panel_restart_does_not_open_it(self):
         self.steady()
-        e = self.restart()
+        e = self.restart(self.routes.DOM_WIDE_SECS + 10)
         self.assertTrue(self.narrow(self.routes.DOM_WIDE_SECS + 10, e))
 
     def test_change_while_the_panel_was_stopped(self):

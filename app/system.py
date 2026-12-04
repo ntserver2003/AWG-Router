@@ -10,9 +10,12 @@
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import glob
 import hashlib
 import http.client
+import ipaddress
 import json
 import logging
 import os
@@ -78,8 +81,12 @@ class _UnixHTTP(http.client.HTTPConnection):
 
     def connect(self):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(self.timeout)
-        s.connect(self._path)
+        try:
+            s.settimeout(self.timeout)
+            s.connect(self._path)
+        except OSError:
+            s.close()                   # Docker нет или он перезапускается: сокет не оставлять сборщику мусора
+            raise
         self.sock = s
 
 
@@ -131,6 +138,31 @@ def docker_events(fn) -> None:
                 fn(name)
     finally:
         conn.close()
+
+
+def docker_nets() -> tuple[list[str], list[str]]:
+    """Сети Docker этого сервера (IPv4) и адреса AmneziaDNS (контейнеры приложения AmneziaVPN «amnezia-dns…»: его DNS
+    приложение вписывает своим клиентам) — клиентам VPN закрыто первое, кроме второго (Л1.08). → (сети, адреса)."""
+    nets, dns = set(), set()
+    for n in docker_get("/networks") or []:
+        for c in ((n.get("IPAM") or {}).get("Config") or []):
+            try:
+                net = ipaddress.ip_network(str(c.get("Subnet") or ""), strict=False)
+            except ValueError:
+                continue
+            if net.version == 4 and net.prefixlen:
+                nets.add(str(net))
+    # и остановленные (all=1): AmneziaDNS, который не работал, пока панель читала список (перезагрузка, перезапуск), иначе
+    # до следующего чтения оставался закрыт — у клиентов приложения не было имён (Т8); адрес у приложения постоянный
+    for c in docker_get("/containers/json?all=1") or []:
+        if any(str(n).lstrip("/").startswith("amnezia-dns") for n in c.get("Names") or ()):
+            for nw in ((c.get("NetworkSettings") or {}).get("Networks") or {}).values():
+                try:
+                    dns.add(str(ipaddress.IPv4Address((nw.get("IPAMConfig") or {}).get("IPv4Address")
+                                                      or nw.get("IPAddress") or "")))
+                except ValueError:
+                    pass
+    return sorted(nets), sorted(dns)
 
 
 def docker_containers() -> list[str]:
@@ -303,6 +335,20 @@ class Target:
         """Есть ли интерфейс сервера в его сети (контейнер мог остаться без awg0, если упал amneziawg-go)."""
         return self.ns(["ip", "link", "show", self.iface], check=False).returncode == 0
 
+    def _iface_now(self) -> bool:
+        return self.is_up()
+
+    def stays_up(self, secs: float = None, hold: float = None) -> bool:
+        """После перезапуска: интерфейс сервера поднялся и не пропал через hold секунд — значения, которых AmneziaWG
+        не принимает, валят его сразу или сразу после подъёма (S4 = 65535, Л4.08)."""
+        end = time.monotonic() + (RESTART_UP_SECS if secs is None else secs)
+        while not self._iface_now():
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.5)
+        time.sleep(RESTART_HOLD if hold is None else hold)
+        return self._iface_now()
+
     def restart(self) -> None:
         raise NotImplementedError
 
@@ -332,19 +378,55 @@ class ContainerTarget(Target):
     def awg_bin(self) -> str:
         return "wg" if self.iface == "wg0" else "awg"
 
+    _own: bool | None = None
+
+    def sets_own_rules(self) -> bool:
+        """Ставит ли контейнер правила панели сам, до подъёма VPN: свой контейнер панели (awg-server/start.sh) с файлом
+        правил «до панели» рядом с конфигом. Поставленный не панелью — нет, и свой без файла («Когда панель
+        останавливают → Вернуть всё напрямую») — тоже: их запуск панелью идёт через ворота порта (_docker, У7).
+        Читается, пока контейнер работает, и запоминается (после stop файлов не прочитать)."""
+        if self._own is None:
+            hold = os.path.join(self.dir, HOLD_NAME.format(iface=self.iface))
+            self._own = "awgr-hold" in (self.read_file("/opt/amnezia/start.sh") or "") \
+                and self.read_file(hold) is not None
+        return self._own
+
+    def _docker(self, action: str) -> None:
+        """Запуск или перезапуск контейнера сервера самой панелью (кнопка, настройки сервера, копия, «интерфейс пропал»,
+        смена движка). Контейнер, который правил панели сам не ставит, — через ворота порта, как запуск после
+        перезагрузки (О1): без них клиенты, переподключившиеся раньше правил в новой сети, шли мимо выходов и
+        «Блокировать» (проверка У, У7). Открывает их проход после правил; Docker отказал — сразу: контейнер не
+        поднимался заново, а VPN был бы закрыт GATE_SECS зря."""
+        if not self.sets_own_rules():
+            try:
+                info = docker_get(f"/containers/{urllib.parse.quote(self.name)}/json") or {}
+            except (SysError, OSError):
+                info = {}
+            gate_close(_udp_ports(info))
+        try:
+            docker_api("POST", f"/containers/{urllib.parse.quote(self.name)}/{action}", timeout=40)
+        except BaseException:
+            gate_open()
+            raise
+
     def restart(self) -> None:
-        docker_api("POST", f"/containers/{urllib.parse.quote(self.name)}/restart?t=3", timeout=40)
+        self._docker("restart?t=3")
 
     def stop(self) -> None:
+        self.sets_own_rules()                            # запомнить, пока работает: start() — уже без него
         docker_api("POST", f"/containers/{urllib.parse.quote(self.name)}/stop?t=3", timeout=40)
 
     def start(self) -> None:
-        docker_api("POST", f"/containers/{urllib.parse.quote(self.name)}/start", timeout=40)
+        self._docker("start")
+
+    def _iface_now(self) -> bool:
+        return _iface_in(self.name, self.iface)          # после перезапуска у контейнера другой PID
 
     def change_port(self, old_port: int, new_port: int, old_conf: str | None) -> None:
         """Порт контейнера задан Docker'ом при создании: контейнер пересоздаётся с тем же содержимым и новым
         портом (recreate_with_port). Не поднялся — прежний контейнер обратно, с прежним конфигом."""
-        recreate_with_port(self.name, self.dir, self.iface, old_port, new_port, old_conf)
+        recreate_with_port(self.name, self.dir, self.iface, old_port, new_port, old_conf,
+                           gate=not self.sets_own_rules())
 
     def psk_for_new_client(self) -> str:
         # приложение AmneziaVPN использует один общий PSK на всех клиентов
@@ -382,6 +464,13 @@ class HostTarget(Target):
     def _unit(self) -> str | None:
         unit = f"awg-quick@{self.iface}"
         return unit if self.native(["systemctl", "cat", unit], check=False).returncode == 0 else None
+
+    def starting(self) -> bool:
+        """Служба сервера ещё запускается: `awg-quick up` идёт (у Type=oneshot — activating) — интерфейс уже есть, а
+        ключи, адреса, маршрут на каждого клиента и последним PostUp — ещё нет (проверка У, У3). Без службы — False."""
+        unit = self._unit()
+        return bool(unit) and (self.native(["systemctl", "is-active", unit], check=False).stdout or "").strip() \
+            == "activating"
 
     def stop(self) -> None:
         unit = self._unit()
@@ -426,6 +515,8 @@ def _container_target(name: str) -> ContainerTarget:
 # ------------------------------------------------- смена порта контейнера
 PORT_IMAGE = "awg-router-port"       # образы, снятые с контейнера без папки сервера на диске хоста (AmneziaVPN)
 PORT_UP_SECS = 15                    # сколько ждать интерфейс сервера в новом контейнере
+RESTART_UP_SECS = 20                 # после перезапуска с новыми настройками — сколько ждать интерфейс (stays_up)
+RESTART_HOLD = 2                     # и сколько он должен продержаться
 
 
 def recreate_body(info: dict, image: str, old_port: int, new_port: int) -> dict:
@@ -501,12 +592,13 @@ def _tar_one(name: str, text: str) -> bytes:
 
 
 def recreate_with_port(name: str, conf_dir: str, iface: str, old_port: int, new_port: int,
-                       old_conf: str | None) -> None:
+                       old_conf: str | None, gate: bool = False) -> None:
     """Пересоздаёт контейнер сервера с новым портом UDP, сохраняя всё содержимое: ключи, клиентов,
     clientsTable приложения AmneziaVPN. Папка сервера на диске хоста (свой контейнер панели) переходит в
     новый контейнер как есть; иначе с остановленного контейнера снимается образ (docker commit). Прежний
     контейнер удаляется, только когда в новом поднялся интерфейс; иначе он возвращается с прежним конфигом
-    (old_conf) и ошибкой srv.port_failed."""
+    (old_conf) и ошибкой srv.port_failed. gate — контейнер сам правил панели не ставит: и новый, и вернувшийся прежний
+    запускаются через ворота порта (ContainerTarget._docker, У7)."""
     q = urllib.parse.quote
     info = docker_get(f"/containers/{q(name)}/json")
     if not info:
@@ -515,8 +607,16 @@ def recreate_with_port(name: str, conf_dir: str, iface: str, old_port: int, new_
     on_disk = any(m.get("Destination") == conf_dir for m in info.get("Mounts") or [])
     old = f"{name}-old-{_stamp()}"
     renamed, made = False, None
-    # конфиг с новым портом уже записан: оборвись смена посреди — recover_renamed вернёт прежнему контейнеру и его конфиг
-    _port_mark({"old": old, "dir": conf_dir, "iface": iface, "conf": old_conf})
+    # конфиг с новым портом уже записан: оборвись смена посреди — recover_renamed вернёт прежнему контейнеру и его конфиг.
+    # Отметку записать нельзя (диск полон) — смены нет (Л0.01): обрыв без неё оставлял сервер выключенным навсегда;
+    # контейнер не трогали, ему — прежний конфиг
+    err = _port_mark({"old": old, "dir": conf_dir, "iface": iface, "conf": old_conf, "id": info.get("Id"),
+                      "policy": policy})
+    if err:
+        if old_conf is not None:
+            _quiet("PUT", f"/containers/{q(name)}/archive?path={q(conf_dir)}",
+                   body=_tar_one(f"{iface}.conf", old_conf), timeout=30)
+        raise SysError(Msg("srv.port_mark", error=err[:200]))
     try:
         docker_api("POST", f"/containers/{q(name)}/update", body={"RestartPolicy": {"Name": "no"}})
         docker_api("POST", f"/containers/{q(name)}/stop?t=3", timeout=40)     # освобождает порт
@@ -531,6 +631,8 @@ def recreate_with_port(name: str, conf_dir: str, iface: str, old_port: int, new_
                            body=recreate_body(info, image, old_port, new_port)) or {}).get("Id")
         for net, ep in extra_networks(info).items():
             docker_api("POST", f"/networks/{q(net)}/connect", body={"Container": made, "EndpointConfig": ep})
+        if gate:
+            gate_close(_udp_ports(docker_get(f"/containers/{q(name)}/json") or {}))
         docker_api("POST", f"/containers/{q(name)}/start", timeout=40)
         if not _wait_iface(name, iface):
             raise SysError(f"{iface} did not come up in {PORT_UP_SECS} s")
@@ -546,6 +648,8 @@ def recreate_with_port(name: str, conf_dir: str, iface: str, old_port: int, new_
         if renamed:
             _quiet("POST", f"/containers/{q(old)}/rename?name={q(name)}")
         _quiet("POST", f"/containers/{q(name)}/update", body={"RestartPolicy": policy})
+        if gate:
+            gate_close(_udp_ports(info))
         _quiet("POST", f"/containers/{q(name)}/restart?t=3", timeout=40)
         _port_mark(None)
         raise SysError(f"new port {new_port}: {e}") from None
@@ -564,30 +668,79 @@ def _port_mark_path() -> str:
     return os.path.join(config.DATA_DIR, "port-change.json")
 
 
-def _port_mark(mark: dict | None) -> None:
+def _port_mark(mark: dict | None) -> str | None:
     """Идущая смена порта контейнера (data/port-change.json): имя прежнего контейнера и его конфиг (в нём ключ сервера —
-    как и state.json, только для root). None — смена закончилась."""
+    как и state.json, только для root). None — смена закончилась. Не записалась — текст ошибки."""
     p = _port_mark_path()
     try:
         if mark is None:
             if os.path.exists(p):
                 os.remove(p)
-            return
+            return None
         fd = os.open(p + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump(mark, f)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(p + ".tmp", p)
+        return None
     except OSError as e:
         log.warning("port change mark: %s", e)
+        return str(e)
 
 
 def _port_mark_done(name: str) -> None:
     """Контейнер сервера с обычным именем работает — смена его порта закончилась (или панель упала уже после неё):
     отметка больше не нужна. Иначе, пропади он потом, recover_renamed вернул бы давний «-old-» со старым конфигом —
-    а у своего контейнера папка сервера общая, и в неё лёг бы прежний список клиентов."""
-    m = _RENAMED.fullmatch(str(_port_mark_get().get("old") or ""))
-    if m and m.group(1) == name:
+    а у своего контейнера папка сервера общая, и в неё лёг бы прежний список клиентов.
+    Но работать может и прежний контейнер, если смену оборвали сразу после «без автозапуска», до остановки (Л4.07): в нём
+    уже конфиг с новым портом, а Docker открывает прежний — панель выдавала бы конфиги, которые не подключаются, а после
+    перезагрузки сервер не поднимался. Такому — прежний конфиг и автозапуск (`_undo_cut`), отметка — только потом."""
+    mark = _port_mark_get()
+    m = _RENAMED.fullmatch(str(mark.get("old") or ""))
+    if not (m and m.group(1) == name):
+        return
+    from . import selfupdate          # selfupdate импортирует system: здесь — при вызове
+    if selfupdate.installer_running():
+        return                        # установщик сам меняет контейнер (refresh_own_server): отметка — его
+    try:
+        info = docker_get(f"/containers/{urllib.parse.quote(name)}/json") or {}
+    except (SysError, OSError):
+        return                        # не знаем, что с контейнером, — отметку не трогаем
+    if _cut_before_stop(name, info, mark):
+        _undo_cut(name, mark)
+    else:
         _port_mark(None)
+
+
+def _cut_before_stop(name: str, info: dict, mark: dict) -> bool:
+    """Работает тот же контейнер, что был до смены (её оборвали до остановки)? Отметка панели знает его Id; у отметки
+    установщика (и панели до 1.26.0) Id нет — тогда по выключенному автозапуску, если его не выключила сама панель
+    контейнеру приложения (app-autostart.json, Л10.01)."""
+    if mark.get("id"):
+        return info.get("Id") == mark["id"]
+    pol = ((info.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name")
+    return pol == "no" and name not in _app_saved()
+
+
+def _undo_cut(name: str, mark: dict) -> None:
+    """Смена прервалась до остановки: интерфейс так и работает на прежнем порту — вернуть прежний конфиг (если он
+    менялся) и автозапуск; перезапуск не нужен. Не вышло — отметка остаётся до следующего прохода."""
+    q = urllib.parse.quote
+    pol = mark.get("policy") if isinstance(mark.get("policy"), dict) and mark["policy"].get("Name") \
+        else {"Name": "always"}
+    try:
+        if isinstance(mark.get("conf"), str) and mark.get("dir") and mark.get("iface"):
+            docker_api("PUT", f"/containers/{q(name)}/archive?path={q(mark['dir'])}",
+                       body=_tar_one(f"{mark['iface']}.conf", mark["conf"]), timeout=30)
+        docker_api("POST", f"/containers/{q(name)}/update", body={"RestartPolicy": pol})
+    except (SysError, OSError) as e:
+        log.warning("container %s: an interrupted port change could not be undone: %s", name, e)
+        return
+    log.warning("container %s: a port change was cut off before the stop — the previous config and the restart "
+                "policy are back", name)
+    _port_mark(None)
+    undone.append(name)
 
 
 def _port_mark_get() -> dict:
@@ -610,15 +763,20 @@ def _wait_iface(name: str, iface: str) -> bool:
     end = time.monotonic() + PORT_UP_SECS
     while time.monotonic() < end:
         time.sleep(1)
-        try:
-            pid = int(((docker_get(f"/containers/{urllib.parse.quote(name)}/json") or {}).get("State") or {})
-                      .get("Pid") or 0)
-            if pid and run(["nsenter", "-t", str(pid), "-n", "--", "ip", "link", "show", iface],
-                           check=False, timeout=5).returncode == 0:
-                return True
-        except (SysError, OSError, subprocess.SubprocessError):
-            pass
+        if _iface_in(name, iface):
+            return True
     return False
+
+
+def _iface_in(name: str, iface: str) -> bool:
+    """Есть ли интерфейс в сети контейнера сейчас (PID — заново: после перезапуска он другой)."""
+    try:
+        pid = int(((docker_get(f"/containers/{urllib.parse.quote(name)}/json") or {}).get("State") or {})
+                  .get("Pid") or 0)
+        return bool(pid) and run(["nsenter", "-t", str(pid), "-n", "--", "ip", "link", "show", iface],
+                                 check=False, timeout=5).returncode == 0
+    except (SysError, OSError, subprocess.SubprocessError):
+        return False
 
 
 # Смена порта (`<имя>-old-<время>`, recreate_with_port) и обновление своего контейнера установщиком
@@ -629,6 +787,7 @@ def _wait_iface(name: str, iface: str) -> bool:
 RECOVER_AFTER = 60
 _RENAMED = re.compile(r"(amnezia-awg2?)-(?:old|prev)-\d{8}-\d{6}")
 recovered: list[str] = []          # что вернули (движок пишет это в журнал событий)
+undone: list[str] = []             # кому вернули прежний конфиг после смены порта, оборванной до остановки (Л4.07)
 
 
 def _docker_time(s) -> float:
@@ -687,6 +846,7 @@ def recover_renamed() -> str | None:
         if old != name:
             docker_api("POST", f"/containers/{q(old)}/rename?name={q(name)}")
         docker_api("POST", f"/containers/{q(name)}/update", body={"RestartPolicy": {"Name": "always"}})
+        _gate_app(name, info)
         docker_api("POST", f"/containers/{q(name)}/start", timeout=40)
     except (SysError, OSError) as e:
         log.warning("container %s left off, could not bring it back: %s", old, e)
@@ -699,6 +859,13 @@ def recover_renamed() -> str | None:
     return name
 
 
+def _gate_app(name: str, info: dict) -> None:
+    """Контейнер приложения (его запускает панель, app-autostart.json) после оборванной смены порта поднимается при
+    запуске панели — через ворота порта, как любой её запуск такого контейнера (У7). Свой контейнер ставит правила сам."""
+    if name in _app_saved():
+        gate_close(_udp_ports(info))
+
+
 def _start_created(name: str) -> str | None:
     """Контейнер сервера создан, но не запущен (State.Status «created») дольше RECOVER_AFTER: запустить. → имя или None."""
     q = urllib.parse.quote
@@ -708,6 +875,7 @@ def _start_created(name: str) -> str | None:
                 or time.time() - _docker_time(info.get("Created")) < RECOVER_AFTER:
             return None
         docker_api("POST", f"/containers/{q(name)}/update", body={"RestartPolicy": {"Name": "always"}})
+        _gate_app(name, info)
         docker_api("POST", f"/containers/{q(name)}/start", timeout=40)
     except (SysError, OSError) as e:
         log.warning("container %s was created and not started, could not start it: %s", name, e)
@@ -715,6 +883,305 @@ def _start_created(name: str) -> str | None:
     log.warning("container %s was created and not started by an interrupted update or port change: started", name)
     recovered.append(name)
     return name
+
+
+# Контейнер приложения AmneziaVPN (1.26.0, Л10.01): правила «до панели» в нём ставить некому (свой start.sh у приложения),
+# и после перезагрузки он поднимался раньше панели — клиенты секунды шли напрямую, мимо выходов и «Блокировать». Панель
+# выключает ему автозапуск Docker (политика перезапуска «no») и запускает его сама, когда уже работает: её правила
+# встают в его сеть сразу (событие Docker и проход). Прежняя политика — в этом файле ({"имя": "always"}), её возвращают
+# «Вернуть всё напрямую», удаление панели и откат на выпуск до 1.26.0 (install.sh, app_autostart_back)
+APP_AUTOSTART = os.path.join(config.DATA_DIR, "app-autostart.json")
+_app_kicked: dict[str, float] = {}   # когда панель последний раз запускала контейнер (не чаще APP_KICK_EVERY)
+APP_KICK_EVERY = 30
+
+
+def _app_saved() -> dict[str, str]:
+    try:
+        with open(APP_AUTOSTART) as f:
+            d = json.load(f)
+        return {str(k): str(v) for k, v in d.items() if re.fullmatch(r"[a-z-]+(:\d+)?", str(v))} \
+            if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _app_save(d: dict[str, str]) -> None:
+    if not d:
+        try:
+            os.unlink(APP_AUTOSTART)
+        except FileNotFoundError:
+            pass
+        return
+    tmp = APP_AUTOSTART + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f)
+    os.replace(tmp, APP_AUTOSTART)
+
+
+def app_autostart_off(name: str) -> bool:
+    """Выключить автозапуск контейнеру приложения AmneziaVPN, сначала запомнив прежнюю политику; приложение вернуло её
+    (переустановка сервера в нём) — снова. Политика «no» и так — ничего (своя у человека: тогда и не запускаем).
+    → True, если политику сменили."""
+    q = urllib.parse.quote
+    info = docker_get(f"/containers/{q(name)}/json") or {}
+    pol = (info.get("HostConfig") or {}).get("RestartPolicy") or {}
+    cur = pol.get("Name") or "no"
+    if cur == "no":
+        return False
+    n = int(pol.get("MaximumRetryCount") or 0)
+    saved = _app_saved()
+    saved[name] = f"{cur}:{n}" if cur == "on-failure" and n else cur
+    _app_save(saved)                                  # сначала запомнить: иначе вернуть было бы нечего
+    docker_api("POST", f"/containers/{q(name)}/update", body={"RestartPolicy": {"Name": "no"}})
+    log.info("container %s: Docker restart policy %s → no, the panel starts it after its rules", name, cur)
+    return True
+
+
+# Общий с установщиком замок (flock): проход панели держит его от проверки «идёт установщик» до выключения автозапуска,
+# установщик при возврате ниже 1.26.0 берёт его на время записи отметки data/installing. Без него проход, проверивший
+# отметку за миг до неё, выключал автозапуск уже после того, как установщик его вернул, — на старом выпуске контейнер
+# после перезагрузки не поднимался (проверка У, У1)
+AUTOSTART_LOCK = os.path.join(config.DATA_DIR, "autostart.lock")
+
+
+@contextlib.contextmanager
+def autostart_lock(wait: float = 5.0):
+    """→ True — замок взят; False — не дождались (установщик держит его миллисекунды): этот шаг — в следующем проходе."""
+    fd = os.open(AUTOSTART_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    got, end = False, time.monotonic() + wait
+    try:
+        while not got:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                got = True
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    break
+                time.sleep(0.05)
+        yield got
+    finally:
+        os.close(fd)
+
+
+def app_autostart_back() -> None:
+    """Вернуть контейнерам приложения прежнюю политику перезапуска («Вернуть всё напрямую», удаление панели)."""
+    saved = _app_saved()
+    q = urllib.parse.quote
+    for name, pol in list(saved.items()):
+        n, _, c = pol.partition(":")
+        try:
+            if docker_get(f"/containers/{q(name)}/json") is not None:
+                docker_api("POST", f"/containers/{q(name)}/update",
+                           body={"RestartPolicy": {"Name": n, **({"MaximumRetryCount": int(c)} if c else {})}})
+            saved.pop(name)
+        except (SysError, OSError) as e:
+            log.warning("container %s: could not put its restart policy back (%s): %s", name, pol, e)
+    _app_save(saved)
+
+
+def start_app_container() -> str | None:
+    """Контейнер приложения с выключенным панелью автозапуском стоит: запустить, как запустил бы Docker с автозапуском, —
+    если его не останавливали руками (перезагрузка, перезапуск Docker, падение, нехватка памяти, `kill -9`; Т7).
+    Остановленный командой Docker (`docker stop`, `docker kill`) стоит до перезапуска Docker. Перед запуском — ворота
+    порта (gate_close, О1): клиенты подключатся, когда в его сети уже правила панели. → имя или None."""
+    q = urllib.parse.quote
+    for name in _app_saved():
+        if time.time() - _app_kicked.get(name, 0.0) < APP_KICK_EVERY:
+            continue
+        try:
+            info = docker_get(f"/containers/{q(name)}/json")
+            st = (info or {}).get("State") or {}
+            if not info or st.get("Running") or st.get("Status") != "exited" or _stopped_by_hand(info):
+                continue
+            _app_kicked[name] = time.time()
+            gate_close(_udp_ports(info))
+            docker_api("POST", f"/containers/{q(name)}/start", timeout=40)
+        except (SysError, OSError) as e:
+            log.warning("container %s: could not start it: %s", name, e)
+            continue
+        log.warning("container %s was stopped (reboot, Docker restart or a crash): started by the panel", name)
+        return name
+    return None
+
+
+_app_hand: dict[tuple, bool] = {}     # (Id, FinishedAt) → остановлен руками: журнал Docker спрашивается раз на остановку
+# Ответ «руками» — и на диске, вместе с тем, какой это запуск Docker (_docker_run): журнал Docker помнит ~256 событий, и
+# проверка здоровья самой панели (3 события раз в 30 с) переписывает его за ~43 минуты — после перезапуска или
+# обновления панели остановленный человеком контейнер считался упавшим и запускался (проверка У, У2). После перезапуска
+# Docker или перезагрузки запись не действует: тогда запустить, как Docker с автозапуском
+APP_HAND = os.path.join(config.DATA_DIR, "app-hand.json")
+APP_HAND_KEEP = 16
+
+
+def _docker_run(proc: str = "/proc") -> str:
+    """Какой это запуск Docker: загрузка системы и время старта процессов dockerd (pid: host — /proc общий с хостом).
+    Перезапуск Docker или перезагрузка его меняют. Не нашли — "" (запись «руками» тогда не действует, как без неё)."""
+    try:
+        with open(f"{proc}/sys/kernel/random/boot_id") as f:
+            boot = f.read().strip()
+        pids = [d for d in os.listdir(proc) if d.isdigit()]
+    except OSError:
+        return ""
+    starts = []
+    for d in pids:
+        try:
+            with open(f"{proc}/{d}/comm") as f:
+                if f.read().strip() != "dockerd":
+                    continue
+            with open(f"{proc}/{d}/stat") as f:
+                starts.append(f"{d}:{f.read().rsplit(')', 1)[1].split()[19]}")      # поле 22: время старта
+        except (OSError, IndexError):
+            continue
+    return f"{boot} {' '.join(sorted(starts))}" if boot and starts else ""
+
+
+def _hand_load() -> dict:
+    try:
+        with open(APP_HAND) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) and isinstance(d.get("stops"), list) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _hand_saved(rec: str) -> bool:
+    d = _hand_load()
+    return rec in d.get("stops", ()) and bool(d.get("docker")) and d["docker"] == _docker_run()
+
+
+def _hand_save(rec: str) -> None:
+    run_id = _docker_run()
+    if not run_id:
+        return
+    d = _hand_load()
+    stops = [x for x in d.get("stops", ()) if isinstance(x, str) and x != rec] if d.get("docker") == run_id else []
+    tmp = APP_HAND + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump({"docker": run_id, "stops": (stops + [rec])[-APP_HAND_KEEP:]}, f)
+        os.replace(tmp, APP_HAND)
+    except OSError as e:
+        log.warning("%s: %s", APP_HAND, e)
+
+
+def _docker_ns(s) -> int:
+    """Время Docker («2026-11-19T04:58:02.123456789Z») → наносекунды; непонятно — 0."""
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z", str(s or ""))
+    if not m:
+        return 0
+    sec = _docker_time(m.group(1))         # «0001-01-01…» — не запускался
+    return int(sec) * 10 ** 9 + int((m.group(2) or "0").ljust(9, "0")) if sec > 0 else 0
+
+
+def _stopped_by_hand(info: dict) -> bool:
+    """Последний запуск контейнера кончился командой Docker («kill» в журнале событий после его StartedAt: `docker stop`,
+    `docker kill`, `docker restart`, сама панель). Падение, нехватка памяти и `kill -9` процесса с хоста такой записи не
+    оставляют — по коду выхода их не отличить: и то и другое 137 (Т7). Журнал Docker — в памяти, несколько сотен
+    последних событий, до перезапуска Docker; записи нет или Docker не ответил — «не руками»: поднять, как поднял бы
+    его Docker с автозапуском."""
+    st = info.get("State") or {}
+    cid, start = str(info.get("Id") or ""), _docker_ns(st.get("StartedAt"))
+    key = (cid, st.get("FinishedAt"))
+    if key in _app_hand:
+        return _app_hand[key]
+    if not cid or not start:
+        return False
+    rec = f"{cid} {st.get('FinishedAt')}"
+    if _hand_saved(rec):                   # ответил прошлый запуск панели, Docker с тех пор не перезапускался (У2)
+        _app_hand[key] = True
+        return True
+    flt = urllib.parse.quote(json.dumps({"container": [cid], "event": ["kill"]}))
+    try:
+        evs = docker_log(f"/events?since={start // 10 ** 9}&until={int(time.time()) + 1}&filters={flt}")
+    except (SysError, OSError) as e:
+        log.info("docker events of %s: %s", cid[:12], e)
+        return False
+    hand = any(int(ev.get("timeNano") or 0) > start for ev in evs)
+    if len(_app_hand) > 64:
+        _app_hand.clear()
+    _app_hand[key] = hand
+    if hand:
+        _hand_save(rec)
+    return hand
+
+
+def docker_log(path: str) -> list[dict]:
+    """Прошлые события Docker (GET /events с until — ответ кончается): строки JSON → список."""
+    conn = _UnixHTTP(config.DOCKER_SOCK, 10)
+    try:
+        conn.request("GET", path)
+        r = conn.getresponse()
+        body = r.read(4 * 1024 * 1024)
+        if r.status != 200:
+            raise SysError(f"Docker API /events: HTTP {r.status}")
+    finally:
+        conn.close()
+    out = []
+    for line in body.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict):
+            out.append(ev)
+    return out
+
+
+# Ворота (О1): сеть контейнера появляется при его запуске — раньше правила панели в неё не поставить, а сервер в нём
+# поднимается за доли секунды. Пока панель ставит в новую сеть свои правила, входящие подключения VPN к опубликованному
+# порту контейнера на хосте отбрасываются (клиенты повторяют рукопожатие через секунды). Элемент набора живёт GATE_SECS
+# и сам пропадает, если панель упадёт посередине; gate_open снимает таблицу сразу после правил (Engine._hold_rules).
+# Только пакеты на сам этот сервер (fib daddr type local), как публикация порта в Docker: соединения других контейнеров
+# к чужим серверам на тот же порт проходят (мелочь А10 проверки У). Срок — не дольше 30 с (тест): упади панель между
+# закрытием и открытием — столько VPN не работает ни у кого.
+GATE_TABLE = "awgr_gate"
+GATE_SECS = 30
+_gate = {"on": False}
+
+
+def _udp_ports(info: dict) -> list[int]:
+    out = set()
+    for k, v in ((info.get("HostConfig") or {}).get("PortBindings") or {}).items():
+        if str(k).endswith("/udp"):
+            for b in v or ():
+                p = str((b or {}).get("HostPort") or "")
+                if p.isdigit() and 0 < int(p) < 65536:
+                    out.add(int(p))
+    return sorted(out)
+
+
+def gate_close(ports: list[int]) -> None:
+    if not ports:
+        return
+    els = ", ".join(f"{p} timeout {GATE_SECS}s" for p in ports)
+    text = (f"table inet {GATE_TABLE} {{\n\tset ports {{\n\t\ttype inet_service\n\t\tflags timeout\n\t}}\n"
+            f"\tchain pre {{\n\t\ttype filter hook prerouting priority raw; policy accept;\n"
+            f"\t\tudp dport @ports fib daddr type local drop\n\t}}\n}}\nadd element inet {GATE_TABLE} ports {{ {els} }}\n")
+    try:
+        run(["nsenter", "-t", "1", "-n", "--", "nft", "-f", "-"], input=text, timeout=15)
+        _gate["on"] = True
+    except (SysError, OSError, subprocess.TimeoutExpired) as e:
+        log.warning("closing the VPN port while the rules go in: %s", e)       # запуск — как без ворот
+
+
+def gate_open(always: bool = False) -> None:
+    """Снять ворота: после правил на новой цели; always — удаление панели и остановка (таблица могла остаться пустой)."""
+    if not (_gate["on"] or always):
+        return
+    _gate["on"] = False
+    try:
+        run(["nsenter", "-t", "1", "-n", "--", "nft", "delete", "table", "inet", GATE_TABLE], check=False, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.warning("opening the VPN port: %s", e)                            # сам откроется через GATE_SECS
+
+
+def app_autostart_forget(name: str) -> None:
+    """Свой контейнер сервера под именем бывшего контейнера приложения (его заменили новым сервером установщика, Т14):
+    запись «это контейнер приложения» ему не нужна — иначе панель запускала бы его остановленным руками, а удаление
+    панели ставило бы ему политику приложения."""
+    saved = _app_saved()
+    if saved.pop(name, None) is not None:
+        _app_save(saved)
 
 
 def find_amnezia_container() -> str | None:
@@ -731,6 +1198,7 @@ def discover() -> Target:
     """Находит сервер AWG согласно AWG_MODE (auto | container | host)."""
     mode = config.AWG_MODE
     if mode in ("auto", "container"):
+        start_app_container()          # контейнер приложения после перезагрузки запускает панель (Л10.01)
         name = find_amnezia_container() or recover_renamed()
         if name:
             _port_mark_done(name)
@@ -860,6 +1328,9 @@ class DemoTarget(Target):
 
     def restart(self) -> None:
         self.log.append("docker restart amnezia-awg2")
+
+    def stays_up(self, secs: float = None, hold: float = None) -> bool:
+        return True
 
     def stop(self) -> None:
         self.log.append("docker stop amnezia-awg2")

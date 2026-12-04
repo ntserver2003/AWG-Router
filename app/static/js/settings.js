@@ -21,7 +21,8 @@ function viewTelegram() {
       <div class="field"><span>${esc(t("tg.chat"))}</span>
         <div class="input-btn"><input type="text" data-field="chat_id" id="tg-chat" autocomplete="off" spellcheck="false" dir="ltr" value="${esc(c.chat_id || "")}">
           <button type="button" class="btn sm" id="tg-detect">${esc(t("tg.find"))}</button></div>
-        <span class="hint">${esc(t("tg.chat_hint"))}</span></div>
+        <span class="hint">${esc(t("tg.chat_hint"))}</span>
+        <div class="small" id="tg-code" hidden></div></div>
       <label class="field"><span>${esc(t("tg.lang"))}</span>
         <select id="tg-lang" style="max-width:220px">${Object.entries(LANGS).map(([k, v]) =>
           `<option value="${k}" ${k === (c.enabled || c.token_set ? c.lang : LANG) ? "selected" : ""}>${v.name}</option>`).join("")}</select></label>
@@ -100,8 +101,21 @@ function bindTelegram() {
     toast(t("tg.backup_sent"));
     refresh();
   });
+  // «Найти» по коду подтверждения (Л6.03): первое нажатие — код, его отправляют боту в нужный чат, второе — этот чат
+  // fresh — код на этой странице ещё не показан: сервер даёт новый, а не ищет старый, которого человек не видел
   $("#tg-detect").onclick = busy("#tg-detect", async () => {
-    const r = await api("POST", "telegram/detect", { token: $("#tg-token").value.trim(), via: $("#tg-via").value });
+    const line = $("#tg-code");
+    const r = await api("POST", "telegram/detect", { token: $("#tg-token").value.trim(), via: $("#tg-via").value,
+                                                     fresh: line.hidden });
+    if (r.code) {
+      // в группе бот-неадминистратор видит только адресованные ему команды — для группы готовая строка (Т10)
+      const code = `<bdi dir="ltr"><b>${esc(r.code)}</b></bdi>`;
+      line.innerHTML = r.bot ? th("tg.code_send_group", { code, cmd: `<bdi dir="ltr"><code class="nowrap">/code@${esc(r.bot)} ${esc(r.code)}</code></bdi>` })
+        : th("tg.code_send", { code });
+      line.hidden = false;
+      return;
+    }
+    line.hidden = true;
     $("#tg-chat").value = r.id;
     toast(t("tg.found", { name: r.title || r.id }));
   });
@@ -272,7 +286,14 @@ function showRestore(b) {
 function modalAction(btnId, inputId, fn) {
   const go = async () => {
     const code = codeDigits($("#" + inputId).value);
-    if (code.length !== 6) { $("#" + inputId).focus(); return; }
+    if (code.length !== 6) {
+      // кнопка не молчит: что не так и красная рамка у поля (Л7.19)
+      const el = $("#" + inputId);
+      toast(t("login.code_hint"), true);
+      el.dataset.field = el.dataset.field || inputId;
+      markField({ field: el.dataset.field }, el.parentElement || document);
+      return;
+    }
     $("#" + btnId).disabled = true;
     try { await fn(code); }
     catch (e) {

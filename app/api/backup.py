@@ -328,7 +328,7 @@ def _clean_backup_state(new: dict) -> dict:
     if s.get("client_dns") is not None:
         # IPv6 DNS из копий до 1.6.0 не берём: в туннеле только IPv4
         out["client_dns"] = at("settings.client_dns", lambda: users.check_client_dns(s["client_dns"], old_v6=True))
-    for k in ("panel_dns", "dom_filter"):
+    for k in ("panel_dns", "dom_filter", "docker_visible"):
         if (v := soft(lambda: users.check_flag(s.get(k)), None)) is not None:
             out[k] = v
     if v := soft(lambda: users.check_dns_enc(s.get("panel_dns_enc")), None):
@@ -373,6 +373,11 @@ def clean_server_files(srv: dict, kind: str) -> tuple[awgserver.ServerConf, dict
     for p in sc.peers:
         if not awgconf.KEY_RE.match(p.public_key) or (p.psk and not awgconf.KEY_RE.match(p.psk)):
             bad(Msg("err.backup_field", field="server.peers"))
+        # поле приходит только из копии (у клиентов панели — /32 из подсети), проверка — здесь (Л4.02)
+        if not awgserver.allowed_ips_ok(p.allowed_ips):
+            bad(Msg("err.backup_field", field="server.peers.AllowedIPs"))
+    if awgserver.peers_cover_all(sc.peers):
+        bad(Msg("err.backup_field", field="server.peers.AllowedIPs"))
     awgserver.safe_hooks(sc, kind == "host")
     out = {}
     for name in ("wireguard_psk.key", "wireguard_server_public_key.key"):
@@ -409,6 +414,12 @@ def restore_backup(req):
         if srv.get("kind") != t.kind:
             bad("err.backup_kind")
         sc, srv_files = clean_server_files(srv, t.kind)
+        # контейнер приложения AmneziaVPN: подсеть вписана в его start.sh, и с другой подсетью у клиентов «Напрямую» не
+        # было интернета (Л4.12); «Сервер» её там не меняет — и копия тоже. Отказ — до того, как что-то записано
+        cur = engine.srv.load(t)[0] if t.kind != "host" and t.read_file(t.conf_path) else None
+        if cur is not None and cur.network and sc.network and cur.network.network != sc.network.network \
+                and not engine.srv.subnet_follows_conf(t):
+            bad(Msg("err.backup_subnet", backup=str(sc.network.network), now=str(cur.network.network)))
 
     moved = store.mutate(lambda st: restore_state(st, new))
     engine.traffic.replace(b.get("traffic") or {})
@@ -421,6 +432,8 @@ def restore_backup(req):
             if t.kind != "host" and cur is not None:
                 sc.set("ListenPort", str(cur.port))   # порт контейнера задан Docker'ом
             awgserver.upgrade_i1(sc)                  # старый I1 AmneziaVPN в копии
+            if t.kind == "host" and awgserver.drop_save_config(sc):     # Л4.01
+                engine.event("warn", Msg("ev.saveconfig_off"))
             t.write_file(t.conf_path, sc.render())
             for name, text in srv_files.items():
                 t.write_file(f"{t.dir}/{name}", text, 0o644 if name == "clientsTable" else 0o600)

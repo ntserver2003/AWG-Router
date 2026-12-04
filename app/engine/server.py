@@ -6,7 +6,7 @@ import os
 import threading
 import time
 
-from .. import config, hostnet, kernelmod, system
+from .. import config, hostnet, kernelmod, selfupdate, system
 from ..i18n import Msg, msg_of
 from .common import KERNEL_MIN, RUN_DIR, log
 
@@ -291,6 +291,31 @@ class ServerMixin:
             self._hold_key = key
         except Exception as e:  # noqa: BLE001  — не мешает работе: сработает при следующем применении
             log.warning("rules before the panel starts: %s", e)
+
+    def _app_autostart(self, t: system.Target, st: dict) -> None:
+        """Контейнер приложения AmneziaVPN (правила «до панели» ему не поставить, _hold_path): автозапуск Docker
+        выключен, запускает его панель (system.start_app_container) — иначе после перезагрузки он поднимался раньше
+        панели, и клиенты секунды шли мимо выходов (Л10.01). Каждый проход: приложение могло вернуть свою политику. С
+        «Вернуть всё напрямую» — прежняя политика (без панели всё должно работать, как было)."""
+        if config.DRY_RUN or t.kind != "container":
+            return
+        try:
+            if self._hold_path(t):
+                system.app_autostart_forget(t.name)     # свой контейнер под именем бывшего контейнера приложения (Т14)
+                return
+            # проверка «идёт установщик» и выключение — под общим с ним замком: проход, проверивший отметку за миг до
+            # неё, иначе выключал автозапуск уже после того, как установщик его вернул (У1)
+            with system.autostart_lock() as got:
+                if not got or selfupdate.installer_running():
+                    # идёт установщик: при возврате ниже 1.26.0 он уже вернул контейнеру автозапуск, а эта панель работает
+                    # до конца возврата — выключила бы снова, и на старом выпуске контейнер после перезагрузки не поднялся (Т4)
+                    return
+                if st["settings"].get("on_stop") == "restore":
+                    system.app_autostart_back()
+                elif system.app_autostart_off(t.name):
+                    self.event("info", Msg("ev.app_autostart", name=t.name))
+        except Exception as e:  # noqa: BLE001 — сбой здесь не должен прерывать проход после новых правил
+            log.warning("restart policy of %s: %s", getattr(t, "name", "?"), e)
 
     def _drop_hold(self, t: system.Target) -> None:
         """Убрать файл правил «до панели» (удаление панели): иначе сервер ставил бы их и без неё."""

@@ -731,14 +731,15 @@ class BotFixesTest(unittest.TestCase):
         tgbot.STATE = os.path.join(tempfile.mkdtemp(), "tgbot.json")
 
     def test_name_with_bracket_in_caption(self):
-        """Н25. Вход: клиент «Мама <3». Ожидание: подпись к файлу экранирована (иначе Telegram не примет
-        разметку и файл не придёт, а «<a href=…>» в имени стал бы ссылкой)."""
+        """Н25. Вход: клиент «Мама <3». Ожидание: имени нет ни в подписи QR, ни у файла (ВЛ3, 1.26.0) — значит, и
+        разметке ломаться не на чем (раньше подпись экранировалась: «<a href=…>» в имени стал бы ссылкой)."""
         ops = mock.Mock()
         ops.client_config.return_value = {"name": "Мама <3", "conf": "[Interface]\\n", "filename": "m.conf"}
         b = tgbot.Bot(mock.Mock(), ops)
-        with mock.patch.object(notify, "send_photo"), mock.patch.object(notify, "send_document") as sd:
+        with mock.patch.object(notify, "send_photo") as sp, mock.patch.object(notify, "send_document") as sd:
             b.send_config(tg_cfg(), "pk")
-        self.assertEqual(sd.call_args.args[4], "Мама &lt;3")
+        self.assertEqual(sd.call_args.args[4], "")
+        self.assertNotIn("Мама", sp.call_args.args[3])
 
     def test_control_off_while_waiting(self):
         """Н26. Вход: пока бот ждал команды (до 25 секунд), управление выключили. Ожидание: пришедшие команды
@@ -798,7 +799,7 @@ class InterfaceTest(unittest.TestCase):
 
     def test_dns_filter_shows_save_bar(self):
         """Н32. Галочка «только для адресов из ответов этого DNS» показывает «Сохранить»."""
-        self.assertIn('["#s-pdns", "#s-domf"].forEach', self.js)
+        self.assertIn('["#s-pdns", "#s-domf", "#s-dock"].forEach', self.js)       # и галочка Docker (1.26.0)
 
     def test_lower_buttons_keep_edits(self):
         """Н33. «Сохранить» скорости и «Перезапустить сервер» не выбрасывают несохранённое выше."""
@@ -1257,7 +1258,7 @@ class UninstallPurgeTest(unittest.TestCase):
         self.assertIn("Panel settings in", out)
         self.assertIn("Panel settings removed", out)
         self.assertFalse(os.path.exists(self.panel))
-        self.assertIn("belongs to the AmneziaVPN app", out)
+        self.assertIn("was not made by the panel and stays", out)
 
     def test_keep_settings_by_default(self):
         out, log = self.run_un("yes")                   # Enter — «оставить»

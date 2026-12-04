@@ -1,5 +1,6 @@
 """Тесты разбора конфигов и генерации правил: python3 -m unittest discover tests"""
 import base64
+import hashlib
 import json
 import os
 import shutil
@@ -9,8 +10,13 @@ import sys
 import tempfile
 import unittest
 import zlib
+from unittest import mock
 
+# как test_api: app.config запоминает то, что увидел первым, — без этих строк модуль, загруженный первым, оставлял
+# панель с /data, без DRY_RUN и со случайным паролем для всех следующих модулей (проверка Л, ч. 9)
 os.environ.setdefault("DATA_DIR", tempfile.mkdtemp())
+os.environ.setdefault("DRY_RUN", "1")
+os.environ.setdefault("PANEL_PASSWORD", "test-password")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app import awgconf, lists, nftgen  # noqa: E402
@@ -152,9 +158,6 @@ class NftTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 # ------------------------------------------------------------------ сервер
 from app import awgserver  # noqa: E402
@@ -264,11 +267,26 @@ class ServerConfTest(unittest.TestCase):
 
 
 class InitServerTest(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("awg"), "нужен awg")
+    """Без программы awg (её нет там, где идут юнит-тесты): ключи — случайные байты (Л10.05: тест пропускался везде)."""
+
+    def setUp(self):
+        from app import system
+
+        def fake_awg(args, input=None):
+            if args == ["pubkey"]:
+                return base64.b64encode(hashlib.sha256(input.encode()).digest()).decode()
+            return base64.b64encode(os.urandom(32)).decode()
+        p = mock.patch.object(system, "local_awg", side_effect=fake_awg)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_amnezia_layout(self):
         from app import initserver
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
         self.assertEqual(initserver.main(["--out", d, "--port", "47001"]), 0)
+        for f in ("awg0.conf", "wireguard_server_private_key.key", "wireguard_psk.key"):      # ключи — только root
+            self.assertEqual(os.stat(os.path.join(d, f)).st_mode & 0o777, 0o600, f)
         for f in ("awg0.conf", "wireguard_server_private_key.key", "wireguard_server_public_key.key",
                   "wireguard_psk.key", "clientsTable"):
             self.assertTrue(os.path.exists(os.path.join(d, f)), f)
@@ -455,3 +473,7 @@ class LimitsTest(unittest.TestCase):
         lim.enforce(e, now=1_000_100)
         self.assertTrue(e.clients[0]["enabled"])            # повторно не отключаем
         self.assertIsNone(e.store.st["limits"]["K"]["auto_off"])
+
+
+if __name__ == "__main__":
+    unittest.main()

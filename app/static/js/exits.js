@@ -7,9 +7,12 @@ function viewExits() {
     const h = u.health || {};
     let st = stateBadge(u);
     if (u.enabled && h.healthy && !quotaSwitched(u)) st = `<span class="state"><span class="dot ok"></span>${esc(u.kind === "socks5" ? t("ex.working_socks", { ms: h.latency_ms ?? "?" }) : t("ex.working", { ago: fmtAge(h.handshake_age) }))}</span>`;
-    else if (u.enabled && u.kind === "socks5" && h.error && h.state !== "error") st += ` <span class="small warn-text">${esc(tm(h.error))}</span>`;
+    // SOCKS5 — ошибка проверки прокси, AmneziaWG — «на связи, но трафик за выходом не проходит» (Л3.11)
+    else if (u.enabled && h.error && h.state !== "error") st += ` <span class="small warn-text">${esc(tm(h.error))}</span>`;
     else if (u.enabled && h.state === "error") st = `<span class="state"><span class="dot bad"></span>${esc(tm(h.error) || t("st.error"))}</span>`;
     else if (u.enabled && h.handshake_age) st += ` <span class="muted small">${esc(t("ex.last_handshake", { ago: fmtAge(h.handshake_age) }))}</span>`;
+    // прокси без UDP (Л3.14): выход рабочий (TCP идёт), но без «DNS на сервере» у клиентов не находятся имена сайтов
+    if (u.enabled && u.kind === "socks5" && h.healthy && h.udp === false) st += `<div class="small warn-text">${esc(t(S.settings.panel_dns ? "ex.no_udp" : "ex.no_udp_dns"))}</div>`;
     const ver = u.kind === "socks5" ? "SOCKS5" : u.version ? `AWG ${u.version}` : u.config_error ? "" : "WireGuard";
     return `
     <div class="panel exit ${u.enabled ? "" : "disabled-exit"}" style="--c:${lineVar(u)}">
@@ -156,8 +159,16 @@ async function editUpstream(id) {
   }
   let kind = u ? (u.kind === "socks5" ? "socks5" : "awg") : "awg";
   const buf = { awg: kind === "awg" ? conf : "", socks5: kind === "socks5" ? conf : "" };
-  // что сейчас ведёт на этот выход в общих правилах
-  const routed = new Set(out ? S.routing.rules.filter((r) => r.outbound === out && r.enabled !== false).flatMap((r) => r.lists) : []);
+  // что сейчас ведёт на этот выход в общих правилах. Правило с балансировкой — не «через этот выход», даже если выход в
+  // нём первый: галочки у него нет, оно меняется в своём окне (Л7.17 — снятая галочка удаляла всё правило)
+  const whole = (r) => r.outbound === out && !(r.balance && r.balance.length);
+  const routed = new Set(out ? S.routing.rules.filter((r) => whole(r) && r.enabled !== false).flatMap((r) => r.lists) : []);
+  const balRules = u ? S.routing.rules.filter((r) => r.enabled !== false && (r.balance || []).includes(u.id)) : [];
+  const balLine = (r) => {
+    const name = ruleOwnName(r) || r.lists.map(listName).join(sep("list"));
+    const exits = r.balance.map((id) => (upstreamById(id) || {}).name).filter(Boolean).join(" + ");
+    return `<p class="small muted" data-rbal-ex>${th("ex.route_bal", { rule: `<bdi>${esc(name)}</bdi>`, exits: `<bdi>${esc(exits)}</bdi>` })}</p>`;
+  };
   const dlists = S.lists.filter((l) => l.kind === "domains" && l.id !== (u && u.own_list));
   const nlists = S.lists.filter((l) => l.kind !== "domains");
   const box = (l) => `<label class="check"><input type="checkbox" data-rl="${esc(l.id)}" ${routed.has(l.id) ? "checked" : ""}><span><bdi>${esc(listName(l.id))}</bdi></span></label>`;
@@ -183,7 +194,7 @@ async function editUpstream(id) {
       <textarea data-field="config socks" id="u-conf" dir="ltr" spellcheck="false"></textarea>
       <span class="hint" id="u-conf-h"></span>
     </label>
-    <div class="field" id="u-filef"><input type="file" id="u-file" accept=".conf,.txt,.vpn" aria-label="${esc(t("ex.file"))}"></div>
+    <div class="field" id="u-filef"><span><label class="btn sm" for="u-file">${esc(t("ex.file"))}</label></span><input type="file" id="u-file" accept=".conf,.txt,.vpn" hidden></div>
     <fieldset class="subbox" id="u-route">
       <legend>${esc(t("ex.route_title"))}</legend>
       <p class="small muted" style="margin-top:0">${esc(t("ex.route_hint"))}</p>
@@ -192,6 +203,7 @@ async function editUpstream(id) {
         <span class="hint">${esc(t("ex.route_sites_hint"))}</span></label>
       ${group(t("ex.route_dlists"), dlists)}
       ${group(t("ex.route_nlists"), nlists)}
+      ${balRules.map(balLine).join("")}
       <label class="check"><input type="checkbox" id="u-rdef" ${out && S.routing.default === out ? "checked" : ""}><span>${esc(t("ex.route_default"))}</span></label>
     </fieldset>
     <label class="field"><span>${esc(t("ex.fallback"))}</span>
@@ -203,16 +215,16 @@ async function editUpstream(id) {
       <span class="hint">${esc(t("ex.bind_hint"))}</span></label>` : ""}
     <div class="row2">
       <label class="field"><span>${esc(t("ex.quota"))}</span>
-        <input type="number" data-field="quota_gb" id="u-quota" min="0" step="any" inputmode="decimal" placeholder="${esc(t("cl.no_limit"))}" value="${u && u.quota ? +(u.quota / 1024 ** 3).toFixed(3) : ""}"></label>
+        <input type="text" data-field="quota_gb" id="u-quota" inputmode="decimal" autocomplete="off" placeholder="${esc(t("cl.no_limit"))}" value="${u && u.quota ? +(u.quota / 1024 ** 3).toFixed(3) : ""}"></label>
       <label class="field"><span>${esc(t("ex.quota_action"))}</span>
         <select data-field="quota_action" id="u-qa">${quotaOptions(u)}</select></label>
     </div>
     <p class="small muted" style="margin:-6px 0 14px">${esc(t("ex.quota_hint", { time: monthResetLocal() }))}</p>
     <div class="row2">
       <label class="field"><span>${esc(t("ex.rate_down"))}</span>
-        <input type="number" data-field="rate_down" id="u-rd" min="0" step="any" inputmode="decimal" placeholder="${esc(t("cl.no_limit"))}" value="${u && u.rate_down ? u.rate_down : ""}"></label>
+        <input type="text" data-field="rate_down" id="u-rd" inputmode="decimal" autocomplete="off" placeholder="${esc(t("cl.no_limit"))}" value="${u && u.rate_down ? u.rate_down : ""}"></label>
       <label class="field"><span>${esc(t("ex.rate_up"))}</span>
-        <input type="number" data-field="rate_up" id="u-ru" min="0" step="any" inputmode="decimal" placeholder="${esc(t("cl.no_limit"))}" value="${u && u.rate_up ? u.rate_up : ""}"></label>
+        <input type="text" data-field="rate_up" id="u-ru" inputmode="decimal" autocomplete="off" placeholder="${esc(t("cl.no_limit"))}" value="${u && u.rate_up ? u.rate_up : ""}"></label>
     </div>
     <p class="small muted" style="margin:-6px 0 14px">${esc(t("ex.rate_hint"))}</p>
   `, `<button class="btn" data-close>${esc(t("btn.cancel"))}</button><button class="btn primary" id="u-save">${esc(t(u ? "btn.save" : "btn.add"))}</button>`,
@@ -267,7 +279,6 @@ async function editUpstream(id) {
   };
   draw();
   $("#u-save").onclick = async () => {
-    if (badNumber(["u-quota", "u-rd", "u-ru"])) return;
     const body = { name: $("#u-name").value.trim(), fallback: $("#u-fb").value,
       quota_gb: $("#u-quota").value.trim(), quota_action: $("#u-qa").value,
       rate_down: $("#u-rd").value.trim() || null, rate_up: $("#u-ru").value.trim() || null };

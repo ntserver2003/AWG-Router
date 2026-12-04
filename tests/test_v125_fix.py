@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -182,21 +183,22 @@ class SniEarlyHupTest(unittest.TestCase):
                 "async def again(self):\n    print('REREAD', file=sys.stderr, flush=True); await ra(self)\n"
                 "s.Sniffer.reload = hup; s.Sniffer.reload_async = again; s.main()")
         pr = subprocess.Popen([sys.executable, "-c", code, p, ROOT], stderr=subprocess.PIPE, text=True)
+        lines = []
+        reader = threading.Thread(target=lambda: lines.extend(pr.stderr), daemon=True)
+        reader.start()
         try:
+            # SIGTERM — только после «listening on»: порт открывался раньше, чем вставал обработчик, и тест падал
+            # в 1–2 % прогонов (Л10.02; с 1.26.0 обработчики ставятся и раньше listen)
             deadline = time.monotonic() + 10
-            up = False
-            while time.monotonic() < deadline and pr.poll() is None:
-                try:
-                    socket.create_connection(("127.0.0.1", port), 0.2).close()
-                    up = True
-                    break
-                except OSError:
-                    time.sleep(0.05)
+            while time.monotonic() < deadline and pr.poll() is None and not any("listening on" in x for x in lines):
+                time.sleep(0.05)
             self.assertIsNone(pr.poll(), "посредник завершился от SIGHUP во время запуска")
-            self.assertTrue(up)
+            self.assertTrue(any("listening on" in x for x in lines))
+            socket.create_connection(("127.0.0.1", port), 2).close()
             pr.send_signal(signal.SIGTERM)
-            err = pr.communicate(timeout=10)[1]
-            self.assertIn("REREAD", err, "настройки после раннего SIGHUP не перечитаны")
+            pr.wait(10)
+            reader.join(10)
+            self.assertIn("REREAD", "".join(lines), "настройки после раннего SIGHUP не перечитаны")
         finally:
             if pr.poll() is None:
                 pr.send_signal(signal.SIGTERM)
@@ -232,9 +234,10 @@ class RulesetFixTest(unittest.TestCase):
         for dom in (False, True):
             txt = _ruleset(dom_filter=dom)
             pol = _chain(txt, "p_global")
-            pre = "ip daddr @dom4 " if dom else ""
+            from app import nftgen
+            pre = nftgen.DOM_MATCH if dom else ""
             self.assertIn(f"{pre}tcp dport {{ 80, 443 }} ct state new meta mark set 0xd000 accept", pol)
-            self.assertIn(f"{pre}tcp dport {{ 80, 443 }} ct status dnat accept", pol)
+            self.assertIn(f"{pre}tcp dport {{ 80, 443 }} ct status dnat {nftgen.DOM_CLEAR} accept", pol)
             self.assertNotIn("} meta mark set 0xd000", pol)
             self.assertIn('iifname "awg0" meta mark 0xd000 reject', _chain(txt, "c_forward"))
 
@@ -508,17 +511,22 @@ class InstallerPluginsTest(unittest.TestCase):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d)
         log = os.path.join(d, "apt.log")
+        # apt-cache — как настоящий, ответ по строкам (Л5.11); apt_has — из install.sh
+        with open(os.path.join(d, "apt-cache"), "w") as f:
+            f.write('#!/usr/bin/env bash\nc="(none)"; [ "$2" = docker-compose ] && c="$CAND"; [ "$2" = "$HAS" ] && c=1.0\n'
+                    'printf "%s:\\n" "$2"; sleep 0.05; printf "  Installed: (none)\\n"; sleep 0.05\n'
+                    'printf "  Candidate: %s\\n" "$c"; sleep 0.05; printf "  Version table:\\n"\n')
+        os.chmod(os.path.join(d, "apt-cache"), 0o755)
         stubs = (f'APT_LOG="{log}"; docker() {{ return 1; }}; die() {{ printf "DIE %s\\n" "$1"; exit 1; }}; '
-                 'apt-cache() { echo "  Candidate: $CAND"; }; '
-                 'apt_has() { [ "$1" = "$HAS" ]; }; '
-                 'apt_install() { echo "E: Unable to fetch some archives for $1" >> "$APT_LOG"; return 1; }\n')
-        r = self._bash("HAS=docker-compose-plugin; CAND=1.29.2-3; " + stubs + block, d)
+                 'apt_install() { echo "E: Unable to fetch some archives for $1" >> "$APT_LOG"; return 1; }\n'
+                 + self.fn("apt_has"))
+        r = self._bash("export HAS=docker-compose-plugin; export CAND=1.29.2-3; " + stubs + block, d)
         self.assertIn("E: Unable to fetch some archives for docker-compose-plugin", r.stdout)
         self.assertIn(f"DIE Failed to install Docker Compose (package docker-compose-plugin), see {log}", r.stdout)
-        r = self._bash("HAS=none; CAND=2.26.1-4; " + stubs + block, d)        # Debian 13: пакет docker-compose
+        r = self._bash("export HAS=none; export CAND=2.26.1-4; " + stubs + block, d)        # Debian 13: пакет docker-compose
         self.assertIn(f"(package docker-compose), see {log}", r.stdout)
         os.remove(log)
-        r = self._bash("HAS=none; CAND=1.29.2-3; " + stubs + block, d)        # Debian 12: только Compose v1
+        r = self._bash("export HAS=none; export CAND=1.29.2-3; " + stubs + block, d)        # Debian 12: только Compose v1
         self.assertIn("DIE Failed to install Docker Compose: the system's repositories have no Compose v2 package",
                       r.stdout)
         self.assertFalse(os.path.exists(log))
@@ -684,14 +692,15 @@ class HoldPassTest(unittest.TestCase):
 
     def test_each_place_closes_forwarding(self):
         """Проверка исправлений: и правила до туннелей, и основное применение по отдельности ставят запасную таблицу;
-        зависший nft (TimeoutExpired) — тоже."""
+        зависший nft (TimeoutExpired) — тоже; и nft, который не запустился в основном применении (OSError, Л9.08)."""
         from app import system
         for i, (n_fail, exc) in enumerate((({1}, system.SysError("bad")), ({2}, system.SysError("bad")),
-                                           ({2}, subprocess.TimeoutExpired(["nft"], 60)))):
+                                           ({2}, subprocess.TimeoutExpired(["nft"], 60)),
+                                           ({2}, OSError(12, "Cannot allocate memory")))):
             tg, applied = self._fail_nth(n_fail, exc, f"container:amnezia-awg2:{7300 + i}:e")
             try:
                 self.t.reconcile(tg)
-            except (system.SysError, subprocess.TimeoutExpired):
+            except (system.SysError, subprocess.TimeoutExpired, OSError):
                 pass
             self.assertTrue(applied, (n_fail, exc))
             self.assertIn("hook forward", applied[-1])
@@ -1761,7 +1770,7 @@ class UpgradeImagesCheckTest(unittest.TestCase):
 
     def test_guarded(self):
         text = _read("tests", "e2e", "upgrade.sh")
-        i = text.index('grep -qF "${ref#*@}"')
+        i = text.index('grep -F "${ref#*@}"')
         guard = text.rindex('if [ -f "$DIR/IMAGES" ]; then', 0, i)
         self.assertNotIn("\nfi\n", text[guard:i])
         self.assertIn('[ -n "$ref" ] || fail', text[guard:i])
@@ -2105,8 +2114,11 @@ class QuicForeignMarkTest(unittest.TestCase):
                             {"rules": [], "default": 1, "domain": [(["d"], 1)]}, {}, 1234, frozenset(), quic=True)
         q = r[r.index("\tchain c_quic {"):]
         q = q[:q.index("\n\t}")]
-        self.assertLess(q.index("ip daddr @local4 return"), q.index("meta mark set 0x0"))
-        self.assertLess(q.index("meta mark set 0x0"), q.index("ct mark {"))
+        # чужая метка стирается; остаётся только бит набора «фильтра по DNS» (его ставит своя таблица, Л8.09)
+        from app import config
+        wipe = f"meta mark set meta mark & {config.DOM_BIT:#x}"
+        self.assertLess(q.index("ip daddr @local4 return"), q.index(wipe))
+        self.assertLess(q.index(wipe), q.index("ct mark {"))
 
 
 if __name__ == "__main__":

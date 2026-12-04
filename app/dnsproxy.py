@@ -15,7 +15,8 @@
 Шифрование (настройка encrypt): «doh» — DNS поверх HTTPS (порт 443, RFC 8484), «dot» — поверх TLS
 (порт 853, RFC 7858), «plain» — без шифрования. С шифрованием сертификат сервера проверяется (по имени
 сервиса для известных адресов — KNOWN_NAMES — или по IP-адресу), открытый DNS вместо него не
-используется: сервер не ответил — клиент получает SERVFAIL и спрашивает второй DNS из конфига.
+используется: сервер не ответил — клиент получает SERVFAIL; запрос ко второму DNS из конфига перехватывается сюда же
+(П5, 1.25.0).
 TLS-соединения держатся открытыми (пул на пару «путь, сервер»), чтобы не делать рукопожатие на
 каждый запрос. Без шифрования через выходы SOCKS5 запросы идут по TCP (UDP через прокси часто не
 работает), иначе — UDP, а при обрезанном ответе — TCP.
@@ -69,10 +70,11 @@ import threading
 import time
 
 try:                                    # в панели и тестах — пакет app, у запущенного файла — файлы рядом
-    from . import dohttp
+    from . import dohttp, nftset
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import dohttp  # type: ignore[no-redef]  # noqa: E402
+    import nftset  # type: ignore[no-redef]  # noqa: E402
 
 SO_MARK = 36
 PORT = 53
@@ -155,6 +157,22 @@ SET_LIVE_MAX = 200000       # живых адресов в памяти для �
 SET_SAVE_EVERY = 60         # с: живые адреса набора — в файл (cfg set_file) не чаще, если изменились; при остановке — сразу
 SET_TX_MIN = 1000           # адресов в транзакции nft, если он отказал по размеру (_nft_add); меньше не делим
 _set_tx = [0]               # предел адресов в одной транзакции nft: 0 — нет; ставит отказ nft по размеру
+# запись в набор через netlink (nftset), а не программой nft (Л8.09): nft перед записью скачивает все списки сетей. Ставит
+# панель (cfg set_nl); тесты без него пишут через nft (subprocess.run подменяют)
+_set_nl = [False]
+NFT_ERR_EVERY = 60          # с: ошибка записи в набор — в журнал не чаще (остальные считаются)
+_nft_err = {"at": 0.0, "n": 0}
+
+
+def _nft_error(err: str) -> None:
+    """Ошибка записи в набор — в журнал, но не на каждую пачку: неудачный адрес пишется снова со следующим ответом
+    (Л2.04), и при сбое, который держится, строки шли бы потоком."""
+    now = time.monotonic()
+    _nft_err["n"] += 1
+    if now - _nft_err["at"] >= NFT_ERR_EVERY:
+        more = f" (+{_nft_err['n'] - 1} more)" if _nft_err["n"] > 1 else ""
+        print(f"dnsproxy: nft: {err[:200]}{more}", flush=True)
+        _nft_err["at"], _nft_err["n"] = now, 0
 
 T_OPT, T_SOA, T_A, T_AAAA, T_NS = 41, 6, 1, 28, 2
 T_SVCB, T_HTTPS = 64, 65   # записи SVCB и HTTPS: в HTTPS браузер берёт ключи ECH
@@ -576,7 +594,10 @@ class Proxy:
         self.pools: dict[tuple, Pool] = {}
         self.dom_lists: dict[str, set[str]] = {}
         self._dom_files: dict[str, tuple] = {}       # путь → (признаки файла, разобранное): SIGHUP не разбирает заново
-        self.live: dict[str, float] = {}             # адрес → до какого времени (time.time) он в наборе
+        self.live: dict[str, float] = {}             # адрес → до какого времени (time.time) он жив (resync, set_file)
+        # адрес → до какого времени он точно в наборе (команда nft прошла). Отдельно от live (Л2.04): неудачная запись
+        # не должна считаться удачной, но адрес остаётся живым — его вернёт resync (окно «полчаса перехвата», посредник)
+        self.written: dict[str, float] = {}
         self.pending: dict[str, int] = {}            # адрес → секунд, ещё не отправленные в nftables
         self._flush_at = 0.0
         self.asking: dict[tuple, asyncio.Future] = {}    # одинаковые запросы в пути (Д1): ключ → общая задача
@@ -591,6 +612,7 @@ class Proxy:
         with open(self.conf_path) as f:
             cfg = json.load(f)
         self.net = ipaddress.ip_network(cfg["clients"]) if cfg.get("clients") else None
+        _set_nl[0] = bool(cfg.get("set_nl"))
         self.up_port = int(cfg.get("upstream_port") or PORT)     # не 53 — только в тестах
         # адрес этого DNS: свой DNS правила с ним спрашивал бы сам себя (domain_route его пропускает)
         self.self_addr = cfg.get("listen") if self.up_port == int(cfg.get("port") or PORT) else None
@@ -613,12 +635,7 @@ class Proxy:
         for p in self.__dict__.setdefault("h3pools", {}).values():
             p.close()
         self.h3pools.clear()
-        self.ctx = ssl.create_default_context(cafile=cfg.get("ca_file") or None)   # ca_file — только в тестах
-        self.ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        # DoH: HTTP/2 или HTTP/1.1 — что выберет сервер (ALPN; Quad9 и Яндекс по HTTP/1.1 не отвечают, А1)
-        self.ctx_doh = ssl.create_default_context(cafile=cfg.get("ca_file") or None)
-        self.ctx_doh.minimum_version = ssl.TLSVersion.TLSv1_2
-        self.ctx_doh.set_alpn_protocols(["h2", "http/1.1"])
+        self.ctx, self.ctx_doh = tls_contexts(cfg.get("ca_file") or None)      # ca_file — только в тестах
         if cfg.get("libssl") and dohttp.LIBSSL != (cfg["libssl"],):      # путь к libssl с QUIC — только в тестах
             dohttp.LIBSSL, dohttp._lib, dohttp._lib_tried = (cfg["libssl"],), None, False
         self.dom = cfg.get("dom") or {}
@@ -636,6 +653,7 @@ class Proxy:
         self.dom_lists, self._dom_files = lists, files
         if old and old.get("dom", {}).get("set") != self.dom.get("set"):
             self.live.clear()
+            self.__dict__.setdefault("written", {}).clear()
 
     def domain_route(self, ip: str, name: str):
         """Правило по доменам политики клиента, в чей список входит имя: (путь, серверы, в набор?) — разбирать
@@ -665,11 +683,14 @@ class Proxy:
             return None
         now = time.time()
         writing = self.__dict__.setdefault("writing", {})      # адрес → future команды, которая его добавляет
+        written = self.__dict__.setdefault("written", {})      # тесты собирают Proxy и через __new__
         need = []
         for addr, ttl in ips:
             secs = max(SET_MIN, min(int(ttl), SET_MAX))
-            until = self.live.get(addr, 0)
             w = writing.get(addr)
+            # «уже в наборе» — только если команда nft с ним прошла или ещё идёт: после неудачной записи (nft не уложился в
+            # срок, ошибка netlink) следующий ответ пишет адрес снова и ждёт записи (Л2.04)
+            until = max(written.get(addr, 0), self.live.get(addr, 0) if w is not None else 0)
             if w is not None and w not in need:
                 # команда, которая его добавляет, ещё идёт — ответ ждёт её: и когда адрес уже записан «почти на тот же
                 # срок», и когда этот ответ продлевает срок (TTL больше SET_MIN): до конца первой команды адреса в наборе
@@ -679,8 +700,10 @@ class Proxy:
                 continue
             self.pending[addr] = secs
             if len(self.live) >= SET_LIVE_MAX:
-                self.live.pop(next(iter(self.live)))
-            self.live[addr] = now + secs
+                gone = next(iter(self.live))
+                self.live.pop(gone)
+                written.pop(gone, None)
+            self.live[addr] = max(self.live.get(addr, 0), now + secs)
             batch = self.__dict__.get("_batch")
             if batch is None:
                 batch = self._batch = asyncio.get_running_loop().create_future()
@@ -715,7 +738,10 @@ class Proxy:
                 d = json.load(f)
         except (OSError, ValueError):
             return
-        if not isinstance(d, dict) or d.get("set") != target or not isinstance(d.get("live"), dict):
+        # набор тот же по имени: в 1.25 он жил в таблице панели (awgr), с 1.26.0 — в своей (awgr_dom, Л8.09); иначе
+        # после обновления адреса прошлого запуска не вернулись бы
+        old = d.get("set") if isinstance(d, dict) else None
+        if not (isinstance(old, list) and len(old) == 2 and old[1] == target[1]) or not isinstance(d.get("live"), dict):
             return
         now = time.time()
         for a, t in d["live"].items():
@@ -737,13 +763,14 @@ class Proxy:
 
     def save_set(self, now: bool = False) -> None:
         """Живые адреса набора — в set_file (restore_set при следующем запуске): раз в SET_SAVE_EVERY, если изменились, в
-        потоке (200 000 адресов — доли секунды), и при остановке (now) — сразу. Набор выключен — файл без адресов, чтобы
+        потоке (200 000 адресов — доли секунды), и при остановке (now) — сразу и всегда. Набор выключен — файл без адресов, чтобы
         при следующем включении не вернулись старые."""
         path = (getattr(self, "cfg", None) or {}).get("set_file")      # тесты собирают Proxy и через __new__
         if not path:
             return
         sig = self._set_sig()
-        if sig == getattr(self, "_set_saved", None):
+        # при остановке — всегда: время файла говорит следующему запуску панели, что набор с этого запуска (Л2.10)
+        if sig == getattr(self, "_set_saved", None) and not now:
             return
         if not now and time.monotonic() - getattr(self, "_set_save_at", 0.0) < SET_SAVE_EVERY:
             return
@@ -773,6 +800,7 @@ class Proxy:
         """SIGUSR1: панель пересоздала свою таблицу (а с ней пустой набор) — добавить все живые адреса."""
         now = time.time()
         self.live = {a: t for a, t in self.live.items() if t > now + 5}
+        self.written = {}            # набор мог пересоздаться пустым: «записан» — только после этой записи
         for a, t in self.live.items():
             self.pending[a] = int(t - now)
         # сразу, без SET_FLUSH: пока набор пуст, соединения к сайтам из правил идут мимо обработчика
@@ -788,10 +816,18 @@ class Proxy:
         batch, self.pending = self.pending, {}
         done, self._batch = self.__dict__.get("_batch"), None
         writing = self.__dict__.setdefault("writing", {})
+        written = self.__dict__.setdefault("written", {})
         target = self.dom.get("set")
+        at = time.time()
 
         def finished(_f=None):
-            for a in batch:
+            try:
+                bad = set(_f.result()) if _f is not None else set(batch)
+            except Exception:  # noqa: BLE001
+                bad = set(batch)
+            for a, secs in batch.items():
+                if a not in bad and a in self.live:
+                    written[a] = max(written.get(a, 0), at + secs)      # в наборе до этого срока (ядро считает сроки)
                 if writing.get(a) is done:
                     writing.pop(a, None)
             if done is not None and not done.done():
@@ -809,14 +845,15 @@ class Proxy:
         return fut
 
     @staticmethod
-    def _nft_add(table: str, name: str, items: list) -> None:
+    def _nft_add(table: str, name: str, items: list) -> list[str]:
         """Адреса (адрес, срок) — в набор: одна транзакция nft на пачку (Е2 проверки исправлений П31). Слишком большую
         транзакцию nft не отправит, если у него нет CAP_NET_ADMIN в начальном пространстве имён (Docker в LXC): netlink
         берёт не больше net.core.wmem_max (по умолчанию ~5000 адресов), nft отвечает «Message too long» (musl — «too
         large»). Тогда — частями вдвое меньше, и этот предел запоминается (_set_tx) для следующих пачек. Отказ по размеру
         и у части SET_TX_MIN (меньше не делим) — запись кончается: остальные части такого же размера nft отверг бы так же,
-        а каждый запуск читает всю таблицу панели (со списком России — 135–160 мс на 1 vCPU)."""
-        lim, done = _set_tx[0] or len(items) or 1, 0
+        а каждый запуск читает всю таблицу панели (со списком России — 135–160 мс на 1 vCPU).
+        → адреса, которые записать не удалось (Л2.04: они не считаются записанными, следующий ответ пишет их снова)."""
+        lim, done, bad = _set_tx[0] or len(items) or 1, 0, []
         while done < len(items):
             part = items[done:done + lim]
             err = Proxy._nft_tx(table, name, part)
@@ -825,11 +862,13 @@ class Proxy:
                 lim = _set_tx[0] = max(SET_TX_MIN, len(part) // 2)
                 continue                                 # та же часть — вдвое меньшими транзакциями
             if err:
-                print(f"dnsproxy: nft: {err[:200]}", flush=True)
+                _nft_error(err)
+                bad += [a for a, _t in part]
             if big:
                 print(f"dnsproxy: nft: {len(items) - done} addresses not written", flush=True)
-                return
+                return bad + [a for a, _t in items[done + len(part):]]
             done += len(part)
+        return bad
 
     @staticmethod
     def _nft_tx(table: str, name: str, items: list) -> str:
@@ -839,7 +878,14 @@ class Proxy:
         наборе нет, и с ним — вся транзакция. Ядро применяет транзакцию целиком: адрес ни на миг не пропадает из набора.
         Одна команда nft и читает таблицу панели один раз (resync после пересборки — один процесс, а не по процессу на
         2000 адресов). Адреса в items не повторяются (ключи словаря): второй delete того же адреса отказал бы.
-        → текст ошибки или ""."""
+        Через netlink (nftset.write, cfg set_nl) — то же одной транзакцией, без программы nft; сокет netlink не открылся —
+        программой nft. → текст ошибки или ""."""
+        if _set_nl[0]:
+            try:
+                return nftset.write(table, name, items, timeout=10 + len(items) // 1000)
+            except OSError as e:
+                print(f"dnsproxy: netlink: {e}; writing with nft", flush=True)
+                _set_nl[0] = False
         lines = []
         for i in range(0, len(items), 2000):             # строка — не больше 2000 адресов
             part = items[i:i + 2000]
@@ -924,7 +970,9 @@ class Proxy:
         # (DO). Они — и в ключе кэша: устройство, которое само проверяет DNSSEC (systemd-resolved с DNSSEC=yes), получало
         # из кэша ответ без подписей, если имя первым спросил телефон без них, и имя у него не открывалось.
         flags = (struct.unpack("!H", query[2:4])[0] & 0x0110, bool(q.get("edns")), bool(q.get("do")))
-        key = (mark, servers, q["name"], q["qtype"], q["qclass"], flags)
+        # и можно ли к запасному (Л2.02): ответ запасного, полученный обычным клиентом, доставался из кэша клиенту, у которого
+        # это имя — в правиле без пути (выход лежит), — в Иране и Китае подменённый местным DNS адрес на минуты
+        key = (mark, servers, q["name"], q["qtype"], q["qclass"], flags, bool(fallback))
         hit = self.cache.get(key)
         now = time.monotonic()
         if hit and hit[0] > now:
@@ -944,7 +992,7 @@ class Proxy:
         if fallback and not servers and self.is_direct(mark) and (getattr(self, "cfg", None) or {}).get("direct_fallback"):
             dp = self._dp(mark)
             stage = bool(dp.down or _busy(dp.probe))
-        wkey = key + (tcp, bool(fallback), stage)
+        wkey = key + (tcp, stage)
         asking = self.__dict__.setdefault("asking", {})          # тесты собирают Proxy и через __new__
         joins = self.__dict__.setdefault("joins", {})            # задача → её запрос (Asking)
         task = asking.get(wkey)
@@ -1613,6 +1661,41 @@ class UDPServer(asyncio.DatagramProtocol):
         self.transport.sendto(reply, addr)
 
 
+def tls_contexts(cafile: str | None = None) -> tuple[ssl.SSLContext, ssl.SSLContext]:
+    """TLS для DoT и для DoH: DoH — HTTP/2 или HTTP/1.1, что выберет сервер (ALPN; Quad9 и Яндекс по HTTP/1.1 не отвечают,
+    А1)."""
+    ctx = ssl.create_default_context(cafile=cafile)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx_doh = ssl.create_default_context(cafile=cafile)
+    ctx_doh.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx_doh.set_alpn_protocols(["h2", "http/1.1"])
+    return ctx, ctx_doh
+
+
+async def probe(servers: list[str], mode: str, port: int = PORT, cafile: str | None = None) -> dict[str, list[bool]]:
+    """Сохранение «Сервера» (Л2.05): {адрес: [ответил выбранным шифрованием, ответил без шифрования]} — тем же кодом, что
+    у настоящих запросов, все адреса сразу. Адрес DNS страны или провайдера (DNSPod, Shecan) DoH/DoT не умеет: с ним «DNS
+    на сервере» не получал ни одного ответа, а панель сохраняла без слова."""
+    p = Proxy.__new__(Proxy)
+    p.cfg, p.pools, p.up_port = ({"upstream_port": port} if port != PORT else {}), {}, port
+    p.ctx, p.ctx_doh = tls_contexts(cafile)
+
+    async def ok(coro) -> bool:
+        try:
+            return bool(await asyncio.wait_for(coro, ENC_TIMEOUT))
+        except Exception:  # noqa: BLE001  — не ответил, не тот сертификат, оборвал: «нет»
+            return False
+
+    async def one(s: str):
+        enc = await ok(p._enc(check_query(), s, 0, mode)) if mode in ("doh", "dot") else True
+        return s, [enc, await ok(p._udp(check_query(), s, 0))]
+    try:
+        return dict(await asyncio.gather(*(one(s) for s in servers)))
+    finally:
+        for pool in p.pools.values():
+            pool.close()
+
+
 def raise_open_files_limit() -> None:
     """Мягкий предел открытых файлов, унаследованный от панели (бывает 1024), — до жёсткого, как у sniproxy.py."""
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -1653,6 +1736,10 @@ async def main(conf_path: str) -> None:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--probe"]:              # панель при сохранении «Сервера»: {"servers": [...], "mode": "doh"}
+        _d = json.loads(sys.stdin.read() or "{}")
+        print(json.dumps(asyncio.run(probe([str(x) for x in (_d.get("servers") or [])][:8], str(_d.get("mode"))))))
+        os._exit(0)
     asyncio.run(main(sys.argv[1]))
     # Потоки запросов HTTP/3 и проверки пути (dohttp.run_h3) не прерываются и держали бы выход до своего срока (до 5 с,
     # а замёрзший сервер — ровно 5 с), а панель на SIGTERM ждёт 5 с и потом убивает процесс — под блокировкой прохода.

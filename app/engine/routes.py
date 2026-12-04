@@ -2,6 +2,7 @@
 ip rule и маршруты таблиц выходов, sysctl."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import sys
@@ -434,8 +435,9 @@ class RoutesMixin:
         ещё нет (правила «до панели», _save_hold): трафик на выходы — в блок, «напрямую» — напрямую. Правила «до
         панели» — без меток учёта по правилам: их ставит nft самого сервера, а ядро и nft там могут их не знать.
         sni_wait (и hold) — посредника нет, потому что нет панели: правила до туннелей (_hold_rules), остановка
-        панели (shutdown); у клиентов с правилами по доменам TCP 80/443 и QUIC — в блок (З2). Посредник, который упал
-        при работающей панели (_sync_sni → None), — не здесь: там правила по доменам не действуют, как раньше."""
+        панели (shutdown); у клиентов с правилами по доменам TCP 80/443 и QUIC — в блок (З2); так же, когда посредник
+        не смог запуститься (_sync_sni ставит _sni_wait, Л1.09). Работающий посредник, который упал и ждёт паузу
+        (_sync_sni → None без _sni_wait), — не здесь: там правила по доменам не действуют, как раньше (З2)."""
         labels = self.labels_on() and not hold
         gp, cps = self._policies(st, labels)
         used = {lid for p in [gp, *cps.values()] for l, _ in p["rules"] for lid in l}
@@ -448,7 +450,50 @@ class RoutesMixin:
                                limits=self.limit_rates(st) if labels else None,
                                # правила «до панели» — без путей адресов: после перезагрузки их ip rule ещё нет
                                addrs=None if hold else (getattr(self, "_addr_live", None) or {}),
-                               dns_to=self.dns_redirect(t, st), sni_wait=sniff_port is None and (hold or sni_wait))
+                               dns_to=self.dns_redirect(t, st), sni_wait=sniff_port is None and (hold or sni_wait),
+                               docker=self.docker_block(t, st))
+
+    DOCKER_NETS_EVERY = 60          # с: сети Docker сервера перечитываются не чаще
+
+    def docker_block(self, t: system.Target, st: dict) -> dict | None:
+        """Сети Docker этого сервера для nftgen (Л1.08): закрыты клиентам, а с галочкой «Клиенты видят контейнеры Docker
+        этого сервера» (settings.docker_visible) — open, открыты; и так и так перенаправленное Docker в свой контейнер
+        идёт к нему, а не в выход (У6). None — сетей нет. Список — у самого Docker (раз в DOCKER_NETS_EVERY; не ответил —
+        прежний), без сетей, пересекающихся с сетью клиентов VPN."""
+        if config.DRY_RUN:
+            return None
+        now = time.time()
+        got = getattr(self, "_dock", None)
+        if got is None or now - got[0] >= self.DOCKER_NETS_EVERY:
+            try:
+                nets, dns = system.docker_nets()
+                got = self._dock = (now, nets, dns)
+            except (system.SysError, OSError) as e:
+                log.info("docker networks: %s", e)
+                got = self._dock = (now, *(got[1:] if got else ([], [])))
+        try:
+            la = self.tunnel_addr(t)
+            own = ipaddress.ip_network(la[1], strict=False) if la else None
+        except (ValueError, TypeError, OSError):
+            own = None
+        nets = [n for n in got[1] if not (own and ipaddress.ip_network(n).overlaps(own))]
+        return {"nets": nets, "dns": got[2], "open": bool(st["settings"].get("docker_visible"))} if nets else None
+
+    def docker_started(self) -> None:
+        """Запустился контейнер (событие Docker): новая служба со своей сетью или перезапуск AmneziaDNS. Список сетей —
+        сразу, а не через DOCKER_NETS_EVERY: иначе новая служба до минуты была открыта клиентам, а DNS приложения до
+        минуты закрыт (Т8). Изменился — проход; не изменился — ничего (контейнеры на сервере запускаются часто)."""
+        got = getattr(self, "_dock", None)
+        if got is None:
+            return
+        try:
+            nets, dns = system.docker_nets()
+        except (system.SysError, OSError) as e:
+            log.info("docker networks: %s", e)
+            return
+        if (nets, dns) != (got[1], got[2]):
+            self._dock = (time.time(), nets, dns)
+            self.wake.set()
 
     def dns_redirect(self, t: system.Target, st: dict) -> str | None:
         """Куда перенаправлять DNS клиентов (П5): адрес сервера в туннеле, пока включён «DNS на сервере», — и когда
@@ -516,7 +561,13 @@ class RoutesMixin:
         now = time.time()
         w = getattr(self, "_dom_w", None)
         if w is None:
-            w = self._dom_w = self._load_wide() or {"on": False, "sig": [], "until": 0.0, "first": True}
+            w = self._load_wide()
+            if w and w["on"] and not self._set_file_fresh(now):
+                # фильтр был включён, а набора с прошлого запуска нет или он старше окна: между запусками работал кто-то
+                # другой (откат на 1.24.0 и обратно — она dom-wide.json не трогает и dns-set.json не пишет), устройства
+                # узнавали адреса не у нас — как будто фильтр был выключен (Л2.10)
+                w["on"] = False
+            w = self._dom_w = w or {"on": False, "sig": [], "until": 0.0, "first": True}
         until = w["until"] if on else 0.0
         if on and (not w["on"] or not set(sig) <= set(w["sig"])):
             until = now + DOM_WIDE_SECS
@@ -578,6 +629,16 @@ class RoutesMixin:
     def _wide_path(self) -> str:
         store = getattr(self, "store", None)
         return os.path.join(os.path.dirname(store.path) if store is not None else config.DATA_DIR, "dom-wide.json")
+
+    @staticmethod
+    def _set_file_fresh(now: float) -> bool:
+        """Файл адресов набора (dns-set.json, З8) записан этой панелью не раньше окна назад: при остановке dnsproxy.py
+        пишет его всегда (save_set(now=True)), так что после обычного перезапуска он свежий."""
+        from .dns import DNS_SET_FILE
+        try:
+            return now - os.stat(DNS_SET_FILE).st_mtime < DOM_WIDE_SECS
+        except OSError:
+            return False
 
     def _load_wide(self) -> dict | None:
         try:
